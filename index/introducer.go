@@ -109,46 +109,32 @@ func (s *Writer) introduceSegment(next *segmentIntroduction, introduceSnapshotEp
 	// iterate through current segments
 	var running, docsToPersistCount uint64
 	var memSegments, fileSegments uint64
-	for i := range root.segment {
-		// see if optimistic work included this segment
-		delta, ok := next.obsoletes[root.segment[i].id]
-		if !ok {
-			var err error
-			delta, err = root.segment[i].segment.DocsMatchingTerms(next.idTerms)
-			if err != nil {
-				next.applied <- fmt.Errorf("error computing doc numbers: %v", err)
-				close(next.applied)
-				_ = newSnapshot.Close()
-				return err
-			}
+	for _, seg := range root.segment {
+		deleted, err := next.deletionsFor(seg)
+		if err != nil {
+			next.applied <- fmt.Errorf("error computing doc numbers: %v", err)
+			close(next.applied)
+			_ = newSnapshot.Close()
+			return err
 		}
 
 		newss := &segmentSnapshot{
-			id:      root.segment[i].id,
-			segment: root.segment[i].segment,
-			creator: root.segment[i].creator,
-		}
-
-		// apply new obsoletions
-		if root.segment[i].deleted == nil {
-			newss.deleted = delta
-		} else {
-			newss.deleted = roaring.Or(root.segment[i].deleted, delta)
-		}
-		if newss.deleted.IsEmpty() {
-			newss.deleted = nil
+			id:      seg.id,
+			segment: seg.segment,
+			creator: seg.creator,
+			deleted: deleted,
 		}
 
 		// check for live size before copying
 		if newss.LiveSize() > 0 {
 			newSnapshot.segment = append(newSnapshot.segment, newss)
-			root.segment[i].segment.AddRef()
+			seg.segment.AddRef()
 			newSnapshot.offsets = append(newSnapshot.offsets, running)
 			running += newss.segment.Count()
 		}
 
-		if !root.segment[i].segment.Persisted() {
-			docsToPersistCount += root.segment[i].Count()
+		if !seg.segment.Persisted() {
+			docsToPersistCount += seg.Count()
 			memSegments++
 		} else {
 			fileSegments++
@@ -182,6 +168,27 @@ func (s *Writer) introduceSegment(next *segmentIntroduction, introduceSnapshotEp
 	close(next.applied)
 
 	return nil
+}
+
+func (next *segmentIntroduction) deletionsFor(seg *segmentSnapshot) (*roaring.Bitmap, error) {
+	if len(next.idTerms) == 0 {
+		return seg.deleted, nil
+	}
+	delta, ok := next.obsoletes[seg.id]
+	if !ok {
+		var err error
+		delta, err = seg.segment.DocsMatchingTerms(next.idTerms)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if delta.IsEmpty() {
+		return seg.deleted, nil
+	}
+	if seg.deleted == nil {
+		return delta, nil
+	}
+	return roaring.Or(seg.deleted, delta), nil
 }
 
 func (s *Writer) introducePersist(persist *persistIntroduction, introduceSnapshotEpoch uint64) {

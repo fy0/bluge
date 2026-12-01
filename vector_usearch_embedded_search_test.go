@@ -11,7 +11,22 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/fy0/bluge/index"
 )
+
+func embeddedDocumentID(snapshot *index.Snapshot, globalDoc uint64) (Identifier, error) {
+	recordVectorStoredIDRead()
+	var id Identifier
+	err := snapshot.VisitStoredFields(globalDoc, func(field string, value []byte) bool {
+		if field == _idField {
+			id = Identifier(string(value))
+			return false
+		}
+		return true
+	})
+	return id, err
+}
 
 // referenceEmbeddedSearch is a copy of the search implementation as it existed
 // before candidate identifiers were resolved lazily. It reads the stored
@@ -55,7 +70,8 @@ func referenceEmbeddedSearch(tb testing.TB, e *embeddedUSearchVectorIndex,
 			if segment.deleted != nil && segment.deleted.Contains(localDoc) {
 				continue
 			}
-			id, err := embeddedDocumentID(e.snapshot, segment.offset+uint64(localDoc))
+			number := segment.offset + uint64(localDoc)
+			id, err := embeddedDocumentID(e.snapshot, number)
 			if err != nil {
 				tb.Fatal(err)
 			}
@@ -65,8 +81,10 @@ func referenceEmbeddedSearch(tb testing.TB, e *embeddedUSearchVectorIndex,
 				}
 			}
 			hits = append(hits, VectorHit{
-				ID:    id,
-				Score: usearchScore(VectorSimilarity(segment.payload.Similarity), float64(distances[i])),
+				ID:        id,
+				Score:     usearchScore(VectorSimilarity(segment.payload.Similarity), float64(distances[i])),
+				Number:    number,
+				HasNumber: true,
 			})
 		}
 	}
@@ -120,7 +138,7 @@ func groundTruthHits(tb testing.TB, corpus *embeddedCorpus, scores map[uint64]fl
 		if err != nil {
 			tb.Fatal(err)
 		}
-		hits = append(hits, VectorHit{ID: id, Score: score})
+		hits = append(hits, VectorHit{ID: id, Score: score, Number: doc, HasNumber: true})
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].Score == hits[j].Score {

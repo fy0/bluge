@@ -202,10 +202,10 @@ func mergeStoredAndRemap(segments []*SegmentBase, drops []*roaring.Bitmap,
 	m := storedFieldsMerger{
 		fields: fields, options: options, sameFields: sameFields,
 		values:  make([][][]byte, len(names)),
-		context: visitDocumentCtxPool.Get().(*visitDocumentCtx),
+		context: getVisitDocumentCtx(),
 		writer:  newStoredBlockWriter(w, numDocs),
 	}
-	defer visitDocumentCtxPool.Put(m.context)
+	defer putVisitDocumentCtx(m.context)
 	mappings := make([][]uint64, len(segments))
 	for i, segment := range segments {
 		if isClosed(closeCh) {

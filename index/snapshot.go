@@ -17,11 +17,13 @@ package index
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"container/heap"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -322,6 +324,254 @@ func (i *Snapshot) VisitStoredFields(number uint64, visitor segment.StoredFieldV
 		return err
 	}
 	return nil
+}
+
+const documentIDField = "_id"
+
+func (i *Snapshot) validateDocumentNumbers(numbers []uint64) error {
+	var limit uint64
+	if last := len(i.segment) - 1; last >= 0 {
+		limit = i.offsets[last] + i.segment[last].segment.Count()
+	}
+	for _, number := range numbers {
+		if number >= limit {
+			return fmt.Errorf("document number %d out of range (snapshot has %d document slots)", number, limit)
+		}
+	}
+	return nil
+}
+
+// VisitStoredFieldsBatch visits stored fields in segment and block order, not input order.
+// Stored virtual fields are visited first within each segment. Returning false skips only
+// the current document's remaining fields. Like VisitStoredFields, numbers can address deleted slots.
+func (i *Snapshot) VisitStoredFieldsBatch(numbers []uint64, visitor segment.BatchStoredFieldVisitor) error {
+	if len(numbers) == 0 {
+		return nil
+	}
+	if err := i.validateDocumentNumbers(numbers); err != nil {
+		return err
+	}
+	ordered := slices.Clone(numbers)
+	slices.Sort(ordered)
+	var virtual []segment.Field
+	for _, fields := range i.parent.config.virtualFields {
+		for _, field := range fields {
+			if field.Store() {
+				virtual = append(virtual, field)
+			}
+		}
+	}
+	for len(ordered) > 0 {
+		segIndex, _ := i.segmentIndexAndLocalDocNumFromGlobal(ordered[0])
+		limit := i.offsets[segIndex] + i.segment[segIndex].segment.Count()
+		end := sort.Search(len(ordered), func(pos int) bool { return ordered[pos] >= limit })
+		if err := i.visitStoredFieldGroup(segIndex, ordered[:end], virtual, visitor); err != nil {
+			return err
+		}
+		ordered = ordered[end:]
+	}
+	return nil
+}
+
+func (i *Snapshot) visitStoredFieldGroup(segIndex int, numbers []uint64, virtual []segment.Field,
+	visitor segment.BatchStoredFieldVisitor) error {
+	offset := i.offsets[segIndex]
+	localNumbers := numbers[:0]
+	for _, number := range numbers {
+		if visitVirtualStoredFields(number, virtual, visitor) {
+			localNumbers = append(localNumbers, number-offset)
+		}
+	}
+	if len(localNumbers) == 0 {
+		return nil
+	}
+	seg := i.segment[segIndex]
+	if batch, ok := seg.segment.UnderlyingSegment().(segment.StoredFieldBatchReader); ok {
+		return batch.VisitStoredFieldsBatch(localNumbers, func(local uint64, field string, value []byte) bool {
+			return visitor(offset+local, field, value)
+		})
+	}
+	for _, local := range localNumbers {
+		if err := seg.VisitDocument(local, func(field string, value []byte) bool {
+			return visitor(offset+local, field, value)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func visitVirtualStoredFields(number uint64, virtual []segment.Field, visitor segment.BatchStoredFieldVisitor) bool {
+	for _, field := range virtual {
+		if !visitor(number, field.Name(), field.Value()) {
+			return false
+		}
+	}
+	return true
+}
+
+type documentIDRequest struct {
+	number   uint64
+	position int
+}
+
+// DocumentIDs resolves identifiers in input order, using stored fields for missing or ambiguous doc values.
+func (i *Snapshot) DocumentIDs(numbers []uint64) ([]string, error) {
+	if len(numbers) == 0 {
+		return nil, nil
+	}
+	if err := i.validateDocumentNumbers(numbers); err != nil {
+		return nil, err
+	}
+	requests := make([]documentIDRequest, len(numbers))
+	for pos, number := range numbers {
+		requests[pos] = documentIDRequest{number: number, position: pos}
+	}
+	slices.SortFunc(requests, func(a, b documentIDRequest) int { return cmp.Compare(a.number, b.number) })
+	ids := make([]string, len(numbers))
+	var missing []uint64
+	var values segment.DocumentValueReader
+	var offset, limit uint64
+	virtualID, hasVirtualID := i.virtualStoredID()
+	for _, request := range requests {
+		if request.number >= limit {
+			segIndex, _ := i.segmentIndexAndLocalDocNumFromGlobal(request.number)
+			seg := i.segment[segIndex].segment
+			var err error
+			values, err = seg.DocumentValueReader([]string{documentIDField})
+			if err != nil {
+				return nil, err
+			}
+			offset = i.offsets[segIndex]
+			limit = offset + seg.Count()
+		}
+		id, calls, err := readDocumentID(values, request.number-offset)
+		if err != nil {
+			return nil, err
+		}
+		if calls != 1 {
+			missing = append(missing, request.number)
+			continue
+		}
+		if hasVirtualID {
+			id = virtualID
+		}
+		ids[request.position] = id
+	}
+	if err := i.fillStoredDocumentIDs(ids, requests, missing); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (i *Snapshot) virtualStoredID() (string, bool) {
+	for _, field := range i.parent.config.virtualFields[documentIDField] {
+		if field.Store() {
+			return string(field.Value()), true
+		}
+	}
+	return "", false
+}
+
+func readDocumentID(values segment.DocumentValueReader, number uint64) (string, int, error) {
+	var id string
+	calls := 0
+	err := values.VisitDocumentValues(number, func(_ string, value []byte) {
+		calls++
+		if calls == 1 {
+			id = string(value)
+		}
+	})
+	return id, calls, err
+}
+
+func (i *Snapshot) fillStoredDocumentIDs(ids []string, requests []documentIDRequest, missing []uint64) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	stored := make(map[uint64]string, len(missing))
+	err := i.VisitStoredFieldsBatch(missing, func(number uint64, field string, value []byte) bool {
+		if field == documentIDField {
+			stored[number] = string(value)
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	for _, request := range requests {
+		if id, ok := stored[request.number]; ok {
+			ids[request.position] = id
+		}
+	}
+	return nil
+}
+
+// DocNumbersByIDs resolves the first live document number for each matching identifier.
+func (i *Snapshot) DocNumbersByIDs(ids []string) (map[string]uint64, error) {
+	found := make(map[string]uint64, len(ids))
+	pending := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		pending[id] = struct{}{}
+	}
+	for segIndex, seg := range i.segment {
+		if len(pending) == 0 {
+			break
+		}
+		if err := lookupDocumentNumbersByID(seg, i.offsets[segIndex], pending, found); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+func lookupDocumentNumbersByID(seg *segmentSnapshot, offset uint64, pending map[string]struct{}, found map[string]uint64) (err error) {
+	dict, err := seg.segment.Dictionary(documentIDField)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := dict.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	var postings segment.PostingsList
+	for id := range pending {
+		postings, err = dict.PostingsList([]byte(id), seg.deleted, postings)
+		if err != nil {
+			return err
+		}
+		if postings.Count() == 0 {
+			continue
+		}
+		number, ok, err := firstPostingNumber(postings)
+		if err != nil {
+			return err
+		}
+		if ok {
+			found[id] = offset + number
+			delete(pending, id)
+		}
+	}
+	return nil
+}
+
+func firstPostingNumber(postings segment.PostingsList) (number uint64, ok bool, err error) {
+	iterator, err := postings.Iterator(false, false, false, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() {
+		if closeErr := iterator.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	posting, err := iterator.Next()
+	if err != nil || posting == nil {
+		return 0, false, err
+	}
+	return posting.Number(), true, nil
 }
 
 func (i *Snapshot) segmentIndexAndLocalDocNumFromGlobal(docNum uint64) (segmentIndex int, localDocNum uint64) {

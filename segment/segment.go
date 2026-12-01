@@ -25,6 +25,14 @@ var ErrClosed = fmt.Errorf("index closed")
 
 type StoredFieldVisitor func(field string, value []byte) bool
 
+// BatchStoredFieldVisitor returns false to skip the current document's remaining fields.
+type BatchStoredFieldVisitor func(num uint64, field string, value []byte) bool
+
+// StoredFieldBatchReader optionally reads stored fields for sorted segment-local document numbers.
+type StoredFieldBatchReader interface {
+	VisitStoredFieldsBatch(nums []uint64, visitor BatchStoredFieldVisitor) error
+}
+
 type DocumentValueVisitor func(field string, term []byte)
 
 type Term interface {

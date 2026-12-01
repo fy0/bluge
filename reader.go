@@ -69,6 +69,51 @@ func (r *Reader) VisitStoredFields(number uint64, visitor StoredFieldVisitor) er
 	return r.reader.VisitStoredFields(number, segment.StoredFieldVisitor(visitor))
 }
 
+// BatchStoredFieldVisitor receives one stored value. Copy value to retain it beyond the callback.
+type BatchStoredFieldVisitor func(number uint64, field string, value []byte) bool
+
+// BatchStoredFieldByIDVisitor receives one stored value. Copy value to retain it beyond the callback.
+type BatchStoredFieldByIDVisitor func(id Identifier, field string, value []byte) bool
+
+// VisitStoredFieldsBatch visits fields in segment and block order, not input order.
+// Stored virtual fields are visited first within each segment.
+// Returning false skips only the current document's remaining fields.
+func (r *Reader) VisitStoredFieldsBatch(numbers []uint64, visitor BatchStoredFieldVisitor) error {
+	return r.reader.VisitStoredFieldsBatch(numbers, segment.BatchStoredFieldVisitor(visitor))
+}
+
+// VisitStoredFieldsByIDs visits fields in segment and block order, not input order.
+// Missing or deleted IDs are skipped. Returning false skips only the current document's remaining fields.
+func (r *Reader) VisitStoredFieldsByIDs(ids []Identifier, visitor BatchStoredFieldByIDVisitor) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	keys := make([]string, len(ids))
+	for pos, id := range ids {
+		keys[pos] = string(id)
+	}
+	found, err := r.reader.DocNumbersByIDs(keys)
+	if err != nil {
+		return err
+	}
+	numbers := make([]uint64, 0, len(found))
+	byNumber := make(map[uint64][]Identifier, len(found))
+	for id, number := range found {
+		if len(byNumber[number]) == 0 {
+			numbers = append(numbers, number)
+		}
+		byNumber[number] = append(byNumber[number], Identifier(id))
+	}
+	return r.VisitStoredFieldsBatch(numbers, func(number uint64, field string, value []byte) bool {
+		ids := byNumber[number]
+		remaining := slices.DeleteFunc(ids, func(id Identifier) bool { return !visitor(id, field, value) })
+		if len(remaining) != len(ids) {
+			byNumber[number] = remaining
+		}
+		return len(remaining) > 0
+	})
+}
+
 func (r *Reader) Search(ctx context.Context, req SearchRequest) (search.DocumentMatchIterator, error) {
 	collector := req.Collector()
 	searcher, err := req.Searcher(r.reader, r.config)
@@ -155,35 +200,19 @@ func (r *Reader) vectorFilterDocumentNumbers(ctx context.Context, filter Query) 
 }
 
 func (r *Reader) vectorFilterIDs(ctx context.Context, filter Query) (map[Identifier]struct{}, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	iterator, err := r.Search(ctx, NewAllMatches(filter))
+	numbers, err := r.vectorFilterDocumentNumbers(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	allowed := make(map[Identifier]struct{})
-	for {
-		match, err := iterator.Next()
-		if err != nil {
-			return nil, err
-		}
-		if match == nil {
-			return allowed, nil
-		}
-		var id Identifier
-		err = match.VisitStoredFields(func(field string, value []byte) bool {
-			if field == _idField {
-				id = Identifier(string(value))
-				return false
-			}
-			return true
-		})
-		if err != nil {
-			return nil, err
-		}
-		allowed[id] = struct{}{}
+	ids, err := r.reader.DocumentIDs(numbers)
+	if err != nil {
+		return nil, err
 	}
+	allowed := make(map[Identifier]struct{}, len(ids))
+	for _, id := range ids {
+		allowed[Identifier(id)] = struct{}{}
+	}
+	return allowed, nil
 }
 
 func (r *Reader) DictionaryIterator(field string, automaton segment.Automaton, start, end []byte) (segment.DictionaryIterator, error) {

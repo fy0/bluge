@@ -36,6 +36,13 @@ var NewSegmentBufferAvgBytesPerDocFactor float64 = 1.0
 
 const maxNewSegmentPrealloc = 1 << 20
 
+const (
+	maxInterimBufCap       = 4 << 20
+	maxInterimPostingsCap  = 1 << 16
+	maxInterimFreqNormsCap = 1 << 18
+	maxInterimLocsCap      = 1 << 18
+)
+
 func New(results []*blugeidx.Document, normCalc func(string, int) float32,
 	options blugeseg.BuildOptions) (*SegmentBase, uint64, error) {
 	if len(results) > math.MaxUint32 {
@@ -77,17 +84,23 @@ func New(results []*blugeidx.Document, normCalc func(string, int) float32,
 		uint64(len(s.results)), storedIndexOffset, sectionsIndexOffset)
 
 	totalBytesWritten := s.getBytesWritten()
-	if err == nil && s.reset() == nil {
-		s.lastNumDocs = len(results)
-		s.lastOutSize = len(br.Bytes())
+	if err == nil {
 		sb.setBytesWritten(totalBytesWritten)
-		interimPool.Put(s)
+		s.put(len(results), br.Len())
 	}
 
 	return sb, uint64(len(br.Bytes())), err
 }
 
 var interimPool = sync.Pool{New: func() interface{} { return &interim{} }}
+
+func (s *interim) put(numDocs, outSize int) {
+	if s.shouldPool() && s.reset() == nil {
+		s.lastNumDocs = numDocs
+		s.lastOutSize = outSize
+		interimPool.Put(s)
+	}
+}
 
 type interim struct {
 	bytesWritten atomic.Uint64
@@ -117,7 +130,21 @@ type interim struct {
 	normCalc func(string, int) float32
 }
 
-func (s *interim) reset() (err error) {
+func (s *interim) shouldPool() bool {
+	if s.metaBuf.Cap() > maxInterimBufCap || cap(s.tmp0) > maxInterimBufCap {
+		return false
+	}
+	for _, opaque := range s.opaque {
+		if inv, ok := opaque.(*invertedIndexOpaque); ok &&
+			(inv.builderBuf.Cap() > maxInterimBufCap || cap(inv.Postings) > maxInterimPostingsCap ||
+				cap(inv.freqNormsBacking) > maxInterimFreqNormsCap || cap(inv.locsBacking) > maxInterimLocsCap) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *interim) reset() error {
 	s.results = nil
 	s.chunkMode = 0
 	s.w = nil
@@ -132,9 +159,12 @@ func (s *interim) reset() (err error) {
 
 	s.setBytesWritten(0)
 
+	var err error
 	if s.opaque != nil {
-		for _, v := range s.opaque {
-			err = v.Reset()
+		for _, opaque := range s.opaque {
+			if resetErr := opaque.Reset(); err == nil {
+				err = resetErr
+			}
 		}
 	} else {
 		s.opaque = map[int]resetable{}

@@ -392,20 +392,24 @@ func (e *embeddedUSearchVectorIndex) allowedIDKeys(s embeddedUSearchSegment, key
 			keys[i] = i + 1
 		}
 	}
+	numbers := make([]uint64, len(keys))
+	for pos, key := range keys {
+		numbers[pos] = s.offset + uint64(s.payload.DocIDs[key-1])
+	}
+	ids, err := e.documentIDs(numbers)
+	if err != nil {
+		return nil, err
+	}
 	selected := keys[:0]
-	for _, key := range keys {
-		id, err := embeddedDocumentID(e.snapshot, s.offset+uint64(s.payload.DocIDs[key-1]))
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := allowed[id]; ok {
-			selected = append(selected, key)
+	for pos, id := range ids {
+		if _, ok := allowed[Identifier(id)]; ok {
+			selected = append(selected, keys[pos])
 		}
 	}
 	return selected, nil
 }
 
-// Ties use stored IDs; candidates below the score cutoff need no stored-field reads.
+// Ties use IDs; candidates below the score cutoff need no identifier reads.
 func (e *embeddedUSearchVectorIndex) rankCandidates(candidates []embeddedVectorCandidate,
 	k int) ([]VectorHit, error) {
 	if len(candidates) <= k {
@@ -413,7 +417,7 @@ func (e *embeddedUSearchVectorIndex) rankCandidates(candidates []embeddedVectorC
 			return nil, err
 		}
 		slices.SortFunc(candidates, compareScoreThenID)
-		return vectorHits(candidates, nil), nil
+		return vectorHits(candidates), nil
 	}
 	slices.SortFunc(candidates, func(a, b embeddedVectorCandidate) int {
 		return cmp.Compare(b.score, a.score)
@@ -425,19 +429,15 @@ func (e *embeddedUSearchVectorIndex) rankCandidates(candidates []embeddedVectorC
 	tiedEnd := above + sort.Search(len(candidates)-above, func(i int) bool {
 		return candidates[above+i].score < cutoff
 	})
+	if err := e.resolveCandidateIDs(candidates[:tiedEnd]); err != nil {
+		return nil, err
+	}
 	selected, tied := candidates[:above], candidates[above:tiedEnd]
-	if err := e.resolveCandidateIDs(selected); err != nil {
-		return nil, err
-	}
-	if err := e.resolveCandidateIDs(tied); err != nil {
-		return nil, err
-	}
 	slices.SortFunc(selected, compareScoreThenID)
 	slices.SortFunc(tied, func(a, b embeddedVectorCandidate) int {
 		return cmp.Compare(a.id, b.id)
 	})
-	keep := k - len(selected)
-	return vectorHits(selected, tied[:keep]), nil
+	return vectorHits(candidates[:k]), nil
 }
 
 func compareScoreThenID(a, b embeddedVectorCandidate) int {
@@ -447,31 +447,42 @@ func compareScoreThenID(a, b embeddedVectorCandidate) int {
 	return cmp.Compare(a.id, b.id)
 }
 
-func vectorHits(head, tail []embeddedVectorCandidate) []VectorHit {
-	hits := make([]VectorHit, 0, len(head)+len(tail))
-	for _, candidate := range head {
-		hits = append(hits, VectorHit{ID: candidate.id, Score: candidate.score})
-	}
-	for _, candidate := range tail {
-		hits = append(hits, VectorHit{ID: candidate.id, Score: candidate.score})
+func vectorHits(candidates []embeddedVectorCandidate) []VectorHit {
+	hits := make([]VectorHit, len(candidates))
+	for pos, candidate := range candidates {
+		hits[pos] = VectorHit{ID: candidate.id, Score: candidate.score, Number: candidate.globalDoc, HasNumber: true}
 	}
 	return hits
 }
 
 func (e *embeddedUSearchVectorIndex) resolveCandidateIDs(
 	candidates []embeddedVectorCandidate) error {
+	var numbers []uint64
+	for _, candidate := range candidates {
+		if !candidate.idSet {
+			numbers = append(numbers, candidate.globalDoc)
+		}
+	}
+	ids, err := e.documentIDs(numbers)
+	if err != nil {
+		return err
+	}
+	pos := 0
 	for i := range candidates {
-		if candidates[i].idSet {
-			continue
+		if !candidates[i].idSet {
+			candidates[i].id = Identifier(ids[pos])
+			candidates[i].idSet = true
+			pos++
 		}
-		id, err := embeddedDocumentID(e.snapshot, candidates[i].globalDoc)
-		if err != nil {
-			return err
-		}
-		candidates[i].id = id
-		candidates[i].idSet = true
 	}
 	return nil
+}
+
+func (e *embeddedUSearchVectorIndex) documentIDs(numbers []uint64) ([]string, error) {
+	for range numbers {
+		recordVectorStoredIDRead()
+	}
+	return e.snapshot.DocumentIDs(numbers)
 }
 
 func (s embeddedUSearchSegment) allowedKeys(allowedDocs []uint64) ([]uint64, bool) {
@@ -512,21 +523,6 @@ func (s embeddedUSearchSegment) allowedKeys(allowedDocs []uint64) ([]uint64, boo
 		}
 	}
 	return keys, true
-}
-
-func embeddedDocumentID(snapshot *index.Snapshot, globalDoc uint64) (Identifier, error) {
-	recordVectorStoredIDRead()
-	var id Identifier
-	if err := snapshot.VisitStoredFields(globalDoc, func(field string, value []byte) bool {
-		if field == _idField {
-			id = Identifier(string(value))
-			return false
-		}
-		return true
-	}); err != nil {
-		return "", err
-	}
-	return id, nil
 }
 
 var _ VectorBackend = (*EmbeddedUSearchVectorBackend)(nil)

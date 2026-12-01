@@ -14,8 +14,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-
-	"github.com/fy0/bluge/search"
 )
 
 var (
@@ -195,6 +193,9 @@ type HybridHit struct {
 	VectorScore float64
 	TextRank    int
 	VectorRank  int
+	// Number is valid only within this Reader snapshot. Zero is valid when HasNumber is true.
+	Number    uint64
+	HasNumber bool
 }
 
 func (r *Reader) HybridSearch(ctx context.Context, request *HybridSearchRequest) ([]HybridHit, error) {
@@ -234,20 +235,30 @@ func (r *Reader) hybridTextCandidates(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	var numbers []uint64
+	var matches []hybridCandidate
 	for rank := 1; ; rank++ {
 		match, err := iterator.Next()
 		if err != nil {
 			return nil, err
 		}
 		if match == nil {
-			return candidates, nil
+			break
 		}
-		id, err := documentMatchIdentifier(match)
-		if err != nil {
-			return nil, err
-		}
-		candidates[id] = hybridCandidate{textScore: match.Score, textRank: rank}
+		numbers = append(numbers, match.Number)
+		matches = append(matches, hybridCandidate{textScore: match.Score, textRank: rank, number: match.Number, hasNumber: true})
 	}
+	ids, err := r.reader.DocumentIDs(numbers)
+	if err != nil {
+		return nil, err
+	}
+	for pos, id := range ids {
+		if id == "" {
+			return nil, fmt.Errorf("%w: text result has no stored identifier", ErrHybridInvalidRequest)
+		}
+		candidates[Identifier(id)] = matches[pos]
+	}
+	return candidates, nil
 }
 
 func (r *Reader) hybridVectorCandidates(ctx context.Context,
@@ -271,7 +282,11 @@ func (r *Reader) hybridVectorCandidates(ctx context.Context,
 		return nil, err
 	}
 	for rank, hit := range hits {
-		candidates[hit.ID] = hybridCandidate{vectorScore: hit.Score, vectorRank: rank + 1}
+		candidate := hybridCandidate{vectorScore: hit.Score, vectorRank: rank + 1}
+		if hit.HasNumber {
+			candidate.number, candidate.hasNumber = hit.Number, true
+		}
+		candidates[hit.ID] = candidate
 	}
 	return candidates, nil
 }
@@ -286,6 +301,9 @@ func fuseHybridCandidates(request HybridSearchRequest,
 	for id, candidate := range vector {
 		merged := text[id]
 		merged.vectorScore, merged.vectorRank = candidate.vectorScore, candidate.vectorRank
+		if !merged.hasNumber && candidate.hasNumber {
+			merged.number, merged.hasNumber = candidate.number, true
+		}
 		text[id] = merged
 	}
 	hits := make([]HybridHit, 0, len(text))
@@ -298,6 +316,7 @@ func fuseHybridCandidates(request HybridSearchRequest,
 			ID: id, Score: score,
 			TextScore: candidate.textScore, VectorScore: candidate.vectorScore,
 			TextRank: candidate.textRank, VectorRank: candidate.vectorRank,
+			Number: candidate.number, HasNumber: candidate.hasNumber,
 		})
 	}
 	sort.Slice(hits, func(i, j int) bool {
@@ -325,6 +344,8 @@ type hybridCandidate struct {
 	vectorScore float64
 	textRank    int
 	vectorRank  int
+	number      uint64
+	hasNumber   bool
 }
 
 func hybridDefaultCandidates(k int) int {
@@ -346,23 +367,6 @@ func combineHybridQueries(first, second Query) Query {
 		return first
 	}
 	return NewBooleanQuery().AddMust(first, second)
-}
-
-func documentMatchIdentifier(match *search.DocumentMatch) (Identifier, error) {
-	var id Identifier
-	if err := match.VisitStoredFields(func(field string, value []byte) bool {
-		if field == _idField {
-			id = Identifier(string(value))
-			return false
-		}
-		return true
-	}); err != nil {
-		return "", err
-	}
-	if id == "" {
-		return "", fmt.Errorf("%w: text result has no stored identifier", ErrHybridInvalidRequest)
-	}
-	return id, nil
 }
 
 func normalizeHybridScores(candidates map[Identifier]hybridCandidate,

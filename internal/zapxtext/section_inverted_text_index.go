@@ -549,6 +549,7 @@ func (io *invertedIndexOpaque) Reset() (err error) {
 	}
 	io.Dicts = io.Dicts[:0]
 	for i := range io.DictKeys {
+		clear(io.DictKeys[i])
 		io.DictKeys[i] = io.DictKeys[i][:0]
 	}
 	io.DictKeys = io.DictKeys[:0]

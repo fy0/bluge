@@ -97,34 +97,71 @@ func (s *segmentAdapter) VisitStoredFields(num uint64, visitor blugeseg.StoredFi
 	})
 }
 
+func (s *segmentAdapter) VisitStoredFieldsBatch(nums []uint64, visitor blugeseg.BatchStoredFieldVisitor) error {
+	return s.inner.VisitStoredFieldsBatch(nums, func(num uint64, field string, typ byte, value []byte, pos []uint64) bool {
+		return visitor(num, field, value)
+	})
+}
+
 func (s *segmentAdapter) Count() uint64 {
 	return s.inner.Count()
 }
 
 func (s *segmentAdapter) DocsMatchingTerms(terms []blugeseg.Term) (*roaring.Bitmap, error) {
-	rv := roaring.NewBitmap()
+	if len(terms) == 0 {
+		return roaring.NewBitmap(), nil
+	}
 	for _, term := range terms {
-		dict, err := s.inner.Dictionary(term.Field())
+		if term.Field() != blugeidx.IDFieldName {
+			return s.docsMatchingFieldTerms(terms)
+		}
+	}
+	ids := make([]string, len(terms))
+	for pos, term := range terms {
+		ids[pos] = string(term.Term())
+	}
+	return s.inner.DocNumbers(ids)
+}
+
+func (s *segmentAdapter) docsMatchingFieldTerms(terms []blugeseg.Term) (*roaring.Bitmap, error) {
+	rv := roaring.NewBitmap()
+	byField := make(map[string][]blugeseg.Term)
+	for _, term := range terms {
+		field := term.Field()
+		byField[field] = append(byField[field], term)
+	}
+	for field, fieldTerms := range byField {
+		dict, err := s.inner.Dictionary(field)
 		if err != nil {
 			return nil, err
 		}
-		postings, err := dict.PostingsList(term.Term(), nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		itr := postings.Iterator(false, false, false, nil)
-		for {
-			next, err := itr.Next()
+		var postings scorchseg.PostingsList
+		for _, term := range fieldTerms {
+			postings, err = dict.PostingsList(term.Term(), nil, postings)
 			if err != nil {
 				return nil, err
 			}
-			if next == nil {
-				break
+			if err := unionPostings(rv, postings); err != nil {
+				return nil, err
 			}
-			rv.Add(uint32(next.Number()))
 		}
 	}
 	return rv, nil
+}
+
+func unionPostings(rv *roaring.Bitmap, postings scorchseg.PostingsList) error {
+	if postings, ok := postings.(*zapxtext.PostingsList); ok {
+		postings.OrInto(rv)
+		return nil
+	}
+	itr := postings.Iterator(false, false, false, nil)
+	for {
+		next, err := itr.Next()
+		if err != nil || next == nil {
+			return err
+		}
+		rv.Add(uint32(next.Number()))
+	}
 }
 
 func (s *segmentAdapter) Fields() []string {
@@ -218,15 +255,16 @@ func (d *dictionaryAdapter) Close() error {
 
 func (d *dictionaryAdapter) PostingsList(term []byte, except *roaring.Bitmap,
 	prealloc blugeseg.PostingsList) (blugeseg.PostingsList, error) {
-	var innerPrealloc scorchseg.PostingsList
-	if p, ok := prealloc.(*postingsListAdapter); ok {
-		innerPrealloc = p.inner
+	postings, ok := prealloc.(*postingsListAdapter)
+	if !ok {
+		postings = &postingsListAdapter{}
 	}
-	inner, err := d.inner.PostingsList(term, except, innerPrealloc)
+	inner, err := d.inner.PostingsList(term, except, postings.inner)
 	if err != nil {
 		return nil, err
 	}
-	return &postingsListAdapter{inner: inner}, nil
+	postings.inner = inner
+	return postings, nil
 }
 
 func (d *dictionaryAdapter) Iterator(a blugeseg.Automaton,

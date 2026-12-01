@@ -52,6 +52,9 @@ type VectorFieldSpec struct {
 type VectorHit struct {
 	ID    Identifier
 	Score float64
+	// Number is a document number valid only within this Reader snapshot. Zero is valid when HasNumber is true.
+	Number    uint64
+	HasNumber bool
 }
 
 type VectorIndex interface {

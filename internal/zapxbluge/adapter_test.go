@@ -9,6 +9,7 @@
 package zapxbluge
 
 import (
+	"slices"
 	"testing"
 
 	bleveindex "github.com/blevesearch/bleve_index_api"
@@ -62,5 +63,57 @@ func TestNewPrefersNativeDocumentExporter(t *testing.T) {
 	}
 	if segment.Count() != 1 {
 		t.Fatalf("expected one document, got %d", segment.Count())
+	}
+}
+
+type adapterTestTerm struct{ field, value string }
+
+func (t adapterTestTerm) Field() string { return t.field }
+func (t adapterTestTerm) Term() []byte  { return []byte(t.value) }
+
+func matchingTermTestDoc(t *testing.T, id, field, value string) blugeseg.Document {
+	t.Helper()
+	var fields []*blugeidx.Field
+	for _, term := range []adapterTestTerm{{blugeidx.IDFieldName, id}, {field, value}} {
+		freqs, _ := analysis.TokenFrequency(analysis.TokenStream{{Term: term.Term(), PositionIncr: 1}}, false, 0)
+		fields = append(fields, blugeidx.NewField(term.field, term.Term(), bleveindex.IndexField, 1, freqs, uint64(len(term.value))))
+	}
+	doc, err := blugeidx.NewDocument(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &exporterTestDocument{native: doc}
+}
+
+func TestDocsMatchingTerms(t *testing.T) {
+	docs := []blugeseg.Document{
+		matchingTermTestDoc(t, "a", "color", "red"),
+		matchingTermTestDoc(t, "b", "color", "blue"),
+		matchingTermTestDoc(t, "c", "shape", "round"),
+	}
+	seg, _, err := New(docs, nil, blugeseg.BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		terms []blugeseg.Term
+		want  []uint32
+	}{
+		{name: "empty"},
+		{name: "only identifiers", terms: []blugeseg.Term{
+			adapterTestTerm{blugeidx.IDFieldName, "b"}, adapterTestTerm{blugeidx.IDFieldName, "z"},
+		}, want: []uint32{1}},
+		{name: "mixed fields", terms: []blugeseg.Term{adapterTestTerm{"color", "red"}, adapterTestTerm{"color", "blue"},
+			adapterTestTerm{"color", "missing"}, adapterTestTerm{"shape", "round"}, adapterTestTerm{blugeidx.IDFieldName, "b"}},
+			want: []uint32{0, 1, 2}},
+		{name: "missing field", terms: []blugeseg.Term{adapterTestTerm{"missing", "red"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := seg.DocsMatchingTerms(test.terms)
+			if err != nil || !slices.Equal(got.ToArray(), test.want) {
+				t.Fatalf("got %v, %v; want %v", got, err, test.want)
+			}
+		})
 	}
 }

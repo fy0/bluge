@@ -339,6 +339,8 @@ type visitDocumentCtx struct {
 	blockNum uint64
 }
 
+const maxVisitDocumentCtxBufCap = 1 << 20
+
 var visitDocumentCtxPool = sync.Pool{
 	New: func() interface{} {
 		reuse := &visitDocumentCtx{}
@@ -346,10 +348,40 @@ var visitDocumentCtxPool = sync.Pool{
 	},
 }
 
+func getVisitDocumentCtx() *visitDocumentCtx {
+	return visitDocumentCtxPool.Get().(*visitDocumentCtx)
+}
+
+func putVisitDocumentCtx(vdc *visitDocumentCtx) {
+	vdc.segment = nil
+	vdc.blockNum = 0
+	vdc.reader.Reset(nil)
+	if cap(vdc.buf) <= maxVisitDocumentCtxBufCap {
+		vdc.buf = vdc.buf[:0]
+		visitDocumentCtxPool.Put(vdc)
+	}
+}
+
 func (sb *SegmentBase) VisitStoredFields(num uint64, visitor segment.StoredFieldValueVisitor) error {
-	vdc := visitDocumentCtxPool.Get().(*visitDocumentCtx)
-	defer visitDocumentCtxPool.Put(vdc)
+	vdc := getVisitDocumentCtx()
+	defer putVisitDocumentCtx(vdc)
 	return sb.visitStoredFields(vdc, num, visitor)
+}
+
+// VisitStoredFieldsBatch visits sorted document numbers, reusing each decoded stored block.
+func (sb *SegmentBase) VisitStoredFieldsBatch(nums []uint64,
+	visitor func(num uint64, field string, typ byte, value []byte, pos []uint64) bool) error {
+	vdc := getVisitDocumentCtx()
+	defer putVisitDocumentCtx(vdc)
+	for _, num := range nums {
+		err := sb.visitStoredFields(vdc, num, func(field string, typ byte, value []byte, pos []uint64) bool {
+			return visitor(num, field, typ, value, pos)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (sb *SegmentBase) visitStoredFields(vdc *visitDocumentCtx, num uint64,
@@ -396,8 +428,8 @@ func (sb *SegmentBase) DocID(num uint64) ([]byte, error) {
 		return nil, nil
 	}
 
-	vdc := visitDocumentCtxPool.Get().(*visitDocumentCtx)
-	defer visitDocumentCtxPool.Put(vdc)
+	vdc := getVisitDocumentCtx()
+	defer putVisitDocumentCtx(vdc)
 
 	meta, uncompressed, err := sb.getDocStoredMetaAndData(vdc, num)
 	if err != nil {
@@ -434,32 +466,31 @@ func (sb *SegmentBase) Count() uint64 {
 
 func (sb *SegmentBase) DocNumbers(ids []string) (*roaring.Bitmap, error) {
 	rv := roaring.New()
-
-	if len(sb.fieldsMap) > 0 {
-		idDict, err := sb.dictionary("_id")
+	if len(ids) == 0 {
+		return rv, nil
+	}
+	idDict, err := sb.dictionary("_id")
+	if err != nil {
+		return nil, err
+	}
+	if idDict == nil || idDict.fst == nil || idDict.fst.Len() == 0 {
+		return rv, nil
+	}
+	maxKey, err := idDict.fst.GetMaxKey()
+	if err != nil {
+		return nil, err
+	}
+	maxID := string(maxKey)
+	postingsList := emptyPostingsList
+	for _, id := range ids {
+		if id > maxID {
+			continue
+		}
+		postingsList, err = idDict.postingsList([]byte(id), nil, postingsList)
 		if err != nil {
 			return nil, err
 		}
-		if idDict == nil {
-			return rv, nil
-		}
-
-		postingsList := emptyPostingsList
-
-		sMax, err := idDict.fst.GetMaxKey()
-		if err != nil {
-			return nil, err
-		}
-		sMaxStr := string(sMax)
-		for _, id := range ids {
-			if id <= sMaxStr {
-				postingsList, err = idDict.postingsList([]byte(id), nil, postingsList)
-				if err != nil {
-					return nil, err
-				}
-				postingsList.OrInto(rv)
-			}
-		}
+		postingsList.OrInto(rv)
 	}
 
 	return rv, nil
