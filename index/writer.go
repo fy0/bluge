@@ -15,7 +15,6 @@
 package index
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -25,10 +24,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/fy0/bluge/internal/fsatomic"
 	segment "github.com/fy0/bluge/segment"
-
-	"github.com/RoaringBitmap/roaring/v2"
 )
 
 type Writer struct {
@@ -561,7 +560,7 @@ func (s *Writer) loadSnapshot(epoch uint64) (*Snapshot, error) {
 
 	data, closer, err := s.directory.Load(ItemKindSnapshot, epoch)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("error loading snapshot %d from directory: %w", epoch, err)
 	}
 	// Keep the snapshot locked until every referenced segment is pinned.
 	err = s.readSnapshotData(snapshot, data)
@@ -578,29 +577,31 @@ func (s *Writer) loadSnapshot(epoch uint64) (*Snapshot, error) {
 }
 
 func (s *Writer) readSnapshotData(snapshot *Snapshot, data *segment.Data) error {
-	// wrap the reader so we never read the last 4 bytes (CRC)
-	dataReader := io.LimitReader(data.Reader(), int64(data.Len()-crcWidth))
-	var crcReader *countHashReader
-	if s.config.ValidateSnapshotCRC {
-		crcReader = newCountHashReader(dataReader)
-		dataReader = crcReader
+	if data.Len() < crcWidth {
+		return fmt.Errorf("truncated snapshot %d: missing CRC footer", snapshot.epoch)
 	}
-
-	if _, err := snapshot.ReadFrom(dataReader); err != nil {
+	end := data.Len() - crcWidth
+	if s.config.ValidateSnapshotCRC {
+		checksum := newCountHashReader(data.Reader())
+		if _, err := io.CopyN(io.Discard, checksum, int64(end)); err != nil {
+			return fmt.Errorf("error reading snapshot %d for CRC: %w", snapshot.epoch, err)
+		}
+		fileCRCBytes, err := data.Read(end, data.Len())
+		if err != nil {
+			return fmt.Errorf("error reading snapshot %d CRC: %w", snapshot.epoch, err)
+		}
+		fileCRC := binary.BigEndian.Uint32(fileCRCBytes)
+		if computedCRC := checksum.Sum32(); computedCRC != fileCRC {
+			return fmt.Errorf("CRC mismatch loading snapshot %d: computed: %x file: %x",
+				snapshot.epoch, computedCRC, fileCRC)
+		}
+	}
+	read, err := snapshot.ReadFrom(io.LimitReader(data.Reader(), int64(end)))
+	if err != nil {
 		return err
 	}
-
-	if crcReader != nil {
-		computedCRCBytes := make([]byte, crcWidth)
-		binary.BigEndian.PutUint32(computedCRCBytes, crcReader.Sum32())
-		fileCRCBytes, err := data.Read(data.Len()-crcWidth, data.Len())
-		if err != nil {
-			return fmt.Errorf("error reading snapshot CRC: %w", err)
-		}
-		if !bytes.Equal(computedCRCBytes, fileCRCBytes) {
-			return fmt.Errorf("CRC mismatch loading snapshot %d: computed: %x file: %x",
-				snapshot.epoch, computedCRCBytes, fileCRCBytes)
-		}
+	if read != int64(end) {
+		return fmt.Errorf("snapshot %d has trailing bytes after the last segment record", snapshot.epoch)
 	}
 	return nil
 }
@@ -627,14 +628,22 @@ func (s *Writer) loadSnapshotSegments(snapshot *Snapshot) error {
 func (s *Writer) loadSegment(id uint64, plugin *SegmentPlugin) (*segmentWrapper, error) {
 	data, closer, err := s.directory.Load(ItemKindSegment, id)
 	if err != nil {
-		return nil, fmt.Errorf("error loading segment from directory: %w", err)
+		return nil, fmt.Errorf("error loading segment %d from directory: %w", id, err)
+	}
+	if s.config.ValidateSegmentCRC && plugin.Validate != nil {
+		if err := plugin.Validate(data); err != nil {
+			if closer != nil {
+				err = errors.Join(err, closer.Close())
+			}
+			return nil, fmt.Errorf("error validating segment %d: %w", id, err)
+		}
 	}
 	seg, err := plugin.Load(data)
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
 		}
-		return nil, fmt.Errorf("error loading segment: %v", err)
+		return nil, fmt.Errorf("error loading segment %d: %w", id, err)
 	}
 	return &segmentWrapper{
 		Segment:      seg,

@@ -9,16 +9,16 @@
 package zapxbluge
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	scorchseg "github.com/blevesearch/scorch_segment_api/v2"
 
-	blugeseg "github.com/fy0/bluge/segment"
-
 	"github.com/fy0/bluge/internal/blugeidx"
 	zapxtext "github.com/fy0/bluge/internal/zapxtext"
+	blugeseg "github.com/fy0/bluge/segment"
 )
 
 const (
@@ -51,9 +51,22 @@ func New(results []blugeseg.Document, normCalc func(string, int) float32,
 	return &segmentAdapter{inner: seg}, bytesWritten, nil
 }
 
+var errNilSegmentData = errors.New("nil segment data")
+
+func Validate(data *blugeseg.Data) error {
+	if data == nil {
+		return errNilSegmentData
+	}
+	bytes, err := data.Read(0, data.Len())
+	if err != nil {
+		return err
+	}
+	return zapxtext.VerifyCRC(bytes)
+}
+
 func Load(data *blugeseg.Data) (blugeseg.Segment, error) {
 	if data == nil {
-		return nil, fmt.Errorf("nil segment data")
+		return nil, errNilSegmentData
 	}
 	bytes, err := data.Read(0, data.Len())
 	if err != nil {

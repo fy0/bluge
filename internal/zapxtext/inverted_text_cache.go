@@ -53,7 +53,11 @@ func (c *invertedIndexCache) loadOrCreate(fieldID uint16, mem []byte) (*vellum.F
 	if n <= 0 || length == 0 || length > uint64(len(mem[n:])) {
 		return nil, 0, fmt.Errorf("invalid dictionary length")
 	}
-	fst, err := vellum.Load(mem[n : uint64(n)+length])
+	encoded := mem[n : uint64(n)+length]
+	if err := validateFST(encoded); err != nil {
+		return nil, 0, err
+	}
+	fst, err := vellum.Load(encoded)
 	if err != nil {
 		return nil, 0, err
 	}

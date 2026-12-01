@@ -15,10 +15,7 @@
 package zap
 
 import (
-	"encoding/binary"
 	"fmt"
-
-	"github.com/golang/snappy"
 )
 
 type chunkedIntDecoder struct {
@@ -33,35 +30,42 @@ type chunkedIntDecoder struct {
 	bytesRead uint64
 }
 
-func newChunkedIntDecoder(buf []byte, offset uint64, rv *chunkedIntDecoder) *chunkedIntDecoder {
+func newChunkedIntDecoder(buf []byte, offset uint64, rv *chunkedIntDecoder) (*chunkedIntDecoder, error) {
 	if rv == nil {
-		rv = &chunkedIntDecoder{startOffset: offset, data: buf}
-	} else {
-		rv.startOffset = offset
-		rv.data = buf
+		rv = &chunkedIntDecoder{r: newMemUvarintReader(nil)}
 	}
+	rv.startOffset = offset
+	rv.data = buf
 
-	var n, numChunks uint64
-	var read int
 	if offset == termNotEncoded {
-		numChunks = 0
-	} else {
-		numChunks, read = binary.Uvarint(buf[offset+n : offset+n+binary.MaxVarintLen64])
+		return rv, nil
+	}
+	if offset >= uint64(len(buf)) {
+		return rv, fmt.Errorf("integer stream offset %d out of bounds", offset)
+	}
+	reader := newMemUvarintReader(buf[offset:])
+	numChunks, err := reader.ReadUvarint()
+	if err != nil || numChunks > uint64(reader.Len()) {
+		return rv, fmt.Errorf("invalid integer chunk count")
 	}
 
-	n += uint64(read)
 	if uint64(cap(rv.chunkOffsets)) >= numChunks {
 		rv.chunkOffsets = rv.chunkOffsets[:numChunks]
 	} else {
 		rv.chunkOffsets = make([]uint64, numChunks)
 	}
+	var previous uint64
 	for i := range rv.chunkOffsets {
-		rv.chunkOffsets[i], read = binary.Uvarint(buf[offset+n : offset+n+binary.MaxVarintLen64])
-		n += uint64(read)
+		end, err := reader.ReadUvarint()
+		if err != nil || end < previous || end > uint64(reader.Len()) {
+			return rv, fmt.Errorf("invalid integer chunk offset")
+		}
+		rv.chunkOffsets[i] = end
+		previous = end
 	}
-	rv.bytesRead += n
-	rv.dataStartOffset = offset + n
-	return rv
+	rv.bytesRead += uint64(reader.C)
+	rv.dataStartOffset = offset + uint64(reader.C)
+	return rv, nil
 }
 
 func (d *chunkedIntDecoder) getBytesRead() uint64 {
@@ -70,30 +74,33 @@ func (d *chunkedIntDecoder) getBytesRead() uint64 {
 
 func (d *chunkedIntDecoder) loadChunk(chunk int) error {
 	if d.startOffset == termNotEncoded {
-		d.r = newMemUvarintReader([]byte(nil))
+		d.curChunkBytes = nil
+		d.r.Reset(nil)
 		return nil
 	}
 
-	if chunk >= len(d.chunkOffsets) {
+	if chunk < 0 || chunk >= len(d.chunkOffsets) {
 		return fmt.Errorf("tried to load freq chunk that doesn't exist %d/(%d)",
 			chunk, len(d.chunkOffsets))
 	}
 
-	end, start := d.dataStartOffset, d.dataStartOffset
-	s, e := readChunkBoundary(chunk, d.chunkOffsets)
-	start += s
-	end += e
+	start, end := readChunkBoundary(chunk, d.chunkOffsets)
+	if start > end || d.dataStartOffset > uint64(len(d.data)) || end > uint64(len(d.data))-d.dataStartOffset {
+		return fmt.Errorf("integer chunk %d out of bounds", chunk)
+	}
 
 	var err error
-	encoded := d.data[start:end]
+	encoded := d.data[d.dataStartOffset+start : d.dataStartOffset+end]
 	if len(encoded) == 0 {
-		return fmt.Errorf("empty encoded integer chunk %d", chunk)
+		d.curChunkBytes = nil
+		d.r.Reset(nil)
+		return nil
 	}
 	switch encoded[0] {
 	case intChunkRaw:
 		d.curChunkBytes = encoded[1:]
 	case intChunkSnappy:
-		d.curChunkBytes, err = snappy.Decode(d.uncompressed[:cap(d.uncompressed)], encoded[1:])
+		d.curChunkBytes, err = decodeSnappy(d.uncompressed[:cap(d.uncompressed)], encoded[1:])
 		if err != nil {
 			return fmt.Errorf("error decompressing integer chunk %d: %w", chunk, err)
 		}
@@ -102,11 +109,7 @@ func (d *chunkedIntDecoder) loadChunk(chunk int) error {
 		return fmt.Errorf("unknown integer chunk encoding %d", encoded[0])
 	}
 	d.bytesRead += end - start
-	if d.r == nil {
-		d.r = newMemUvarintReader(d.curChunkBytes)
-	} else {
-		d.r.Reset(d.curChunkBytes)
-	}
+	d.r.Reset(d.curChunkBytes)
 
 	return nil
 }
@@ -132,20 +135,11 @@ func (d *chunkedIntDecoder) readUvarint() (uint64, error) {
 	return d.r.ReadUvarint()
 }
 
-func (d *chunkedIntDecoder) readBytes(start, end int) []byte {
-	return d.curChunkBytes[start:end]
-}
-
-func (d *chunkedIntDecoder) SkipUvarint() {
-	d.r.SkipUvarint()
-}
-
-func (d *chunkedIntDecoder) SkipBytes(count int) {
-	d.r.SkipBytes(count)
-}
-
-func (d *chunkedIntDecoder) Len() int {
-	return d.r.Len()
+func (d *chunkedIntDecoder) readBytes(start, end int) ([]byte, error) {
+	if start < 0 || start > end || end > len(d.curChunkBytes) {
+		return nil, fmt.Errorf("integer chunk byte range out of bounds")
+	}
+	return d.curChunkBytes[start:end], nil
 }
 
 func (d *chunkedIntDecoder) remainingLen() int {

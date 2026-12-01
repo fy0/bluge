@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -581,50 +582,34 @@ func writeVarLenString(w io.Writer, intBuf []byte, str string) (int, error) {
 }
 
 func (i *Snapshot) ReadFrom(r io.Reader) (int64, error) {
-	var bytesRead int64
 	br := bufio.NewReader(r)
 
-	// read bluge snapshot format version
-	peek, err := br.Peek(binary.MaxVarintLen64)
-	if err != nil && err != io.EOF {
-		return bytesRead, fmt.Errorf("error peeking snapshot format version %d: %w", i.epoch, err)
-	}
-	snapshotFormatVersion, n := binary.Uvarint(peek)
-	sz, err := br.Discard(n)
+	snapshotFormatVersion, size, err := readSnapshotUvarint(br)
 	if err != nil {
-		return bytesRead, fmt.Errorf("error reading snapshot format version %d: %w", i.epoch, err)
+		return 0, fmt.Errorf("error reading snapshot format version %d: %w", i.epoch, err)
 	}
-	bytesRead += int64(sz)
 
 	if snapshotFormatVersion == blugeSnapshotFormatVersion1 {
 		n, err := i.readFromVersion1(br)
-		return n + bytesRead, err
+		return n + int64(size), err
 	}
 
-	return bytesRead, fmt.Errorf("unsupportred snapshot format version: %d", snapshotFormatVersion)
+	return int64(size), fmt.Errorf("unsupported snapshot format version: %d", snapshotFormatVersion)
 }
 
 func (i *Snapshot) readFromVersion1(br *bufio.Reader) (int64, error) {
-	var bytesRead int64
-
-	// read number of segments
-	peek, err := br.Peek(binary.MaxVarintLen64)
-	if err != nil && err != io.EOF {
-		return bytesRead, fmt.Errorf("error peeking snapshot number of segments %d: %w", i.epoch, err)
-	}
-	numSegments, n := binary.Uvarint(peek)
-	sz, err := br.Discard(n)
+	numSegments, size, err := readSnapshotUvarint(br)
 	if err != nil {
-		return bytesRead, fmt.Errorf("error reading snapshot number of segments %d: %w", i.epoch, err)
+		return 0, fmt.Errorf("error reading snapshot number of segments %d: %w", i.epoch, err)
 	}
-	bytesRead += int64(sz)
+	bytesRead := int64(size)
 
 	for j := uint64(0); j < numSegments; j++ {
 		segmentBytesRead, ss, err := i.readSegmentSnapshot(br)
-		if err != nil {
-			return bytesRead, err
-		}
 		bytesRead += segmentBytesRead
+		if err != nil {
+			return bytesRead, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+		}
 
 		i.segment = append(i.segment, ss)
 	}
@@ -632,68 +617,50 @@ func (i *Snapshot) readFromVersion1(br *bufio.Reader) (int64, error) {
 	return bytesRead, nil
 }
 
-func (i *Snapshot) readSegmentSnapshot(br *bufio.Reader) (bytesRead int64, ss *segmentSnapshot, err error) {
-	var sz int
-	var segmentType string
-	// read type
-	sz, segmentType, err = readVarLenString(br)
+func (i *Snapshot) readSegmentSnapshot(br *bufio.Reader) (int64, *segmentSnapshot, error) {
+	size, segmentType, err := readVarLenString(br)
+	bytesRead := int64(size)
 	if err != nil {
-		return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+		return bytesRead, nil, err
 	}
-	bytesRead += int64(sz)
 
-	// read ver
-	verBuf := make([]byte, 4)
-	sz, err = br.Read(verBuf)
+	var verBuf [4]byte
+	size, err = io.ReadFull(br, verBuf[:])
+	bytesRead += int64(size)
 	if err != nil {
-		return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+		return bytesRead, nil, err
 	}
-	segmentVersion := binary.BigEndian.Uint32(verBuf)
-	bytesRead += int64(sz)
 
-	// read segment id
-	peekSegmentID, err := br.Peek(binary.MaxVarintLen64)
-	if err != nil && err != io.EOF {
-		return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
-	}
-	segmentID, n := binary.Uvarint(peekSegmentID)
-	sz, err = br.Discard(n)
+	segmentID, size, err := readSnapshotUvarint(br)
+	bytesRead += int64(size)
 	if err != nil {
-		return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+		return bytesRead, nil, err
 	}
-	bytesRead += int64(sz)
 
-	ss = &segmentSnapshot{
+	ss := &segmentSnapshot{
 		id:             segmentID,
 		segmentType:    segmentType,
-		segmentVersion: segmentVersion,
+		segmentVersion: binary.BigEndian.Uint32(verBuf[:]),
 	}
 
-	// read size of deleted bitmap
-	peek, err := br.Peek(binary.MaxVarintLen64)
-	if err != nil && err != io.EOF {
-		return bytesRead, nil, fmt.Errorf("xerror reading snapshot %d: %w", i.epoch, err)
-	}
-	delLen, n := binary.Uvarint(peek)
-	sz, err = br.Discard(n)
+	delLen, size, err := readSnapshotUvarint(br)
+	bytesRead += int64(size)
 	if err != nil {
-		return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+		return bytesRead, nil, err
 	}
-	bytesRead += int64(sz)
 
 	if delLen > 0 {
-		deletedBytes := make([]byte, delLen)
-		sz, err = io.ReadFull(br, deletedBytes)
+		deletedBytes, err := readSnapshotBytes(br, delLen)
 		if err != nil {
-			return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+			return bytesRead, nil, err
 		}
-		bytesRead += int64(sz)
+		bytesRead += int64(len(deletedBytes))
 
 		rr := bytes.NewReader(deletedBytes)
 		deletedBitmap := roaring.NewBitmap()
 		_, err = deletedBitmap.ReadFrom(rr)
 		if err != nil {
-			return bytesRead, nil, fmt.Errorf("error reading snapshot %d: %w", i.epoch, err)
+			return bytesRead, nil, err
 		}
 
 		if !deletedBitmap.IsEmpty() {
@@ -703,25 +670,45 @@ func (i *Snapshot) readSegmentSnapshot(br *bufio.Reader) (bytesRead int64, ss *s
 	return bytesRead, ss, nil
 }
 
-func readVarLenString(r *bufio.Reader) (n int, str string, err error) {
+func readSnapshotUvarint(r *bufio.Reader) (uint64, int, error) {
 	peek, err := r.Peek(binary.MaxVarintLen64)
-	if err != nil {
-		return n, "", err
+	if err != nil && err != io.EOF {
+		return 0, 0, err
 	}
-	strLen, uVarRead := binary.Uvarint(peek)
-	sz, err := r.Discard(uVarRead)
-	if err != nil {
-		return n, "", err
+	value, size := binary.Uvarint(peek)
+	if size <= 0 {
+		return 0, 0, fmt.Errorf("invalid snapshot uvarint")
 	}
-	n += sz
+	read, err := r.Discard(size)
+	return value, read, err
+}
 
-	strBytes := make([]byte, strLen)
-	sz, err = r.Read(strBytes)
-	if err != nil {
-		return n, "", err
+func readSnapshotBytes(r *bufio.Reader, length uint64) ([]byte, error) {
+	if length > math.MaxInt-binary.MaxVarintLen64 {
+		return nil, fmt.Errorf("snapshot byte length %d out of bounds", length)
 	}
-	n += sz
-	return n, string(strBytes), nil
+	if length <= uint64(r.Buffered()) {
+		data := make([]byte, int(length))
+		_, err := io.ReadFull(r, data)
+		return data, err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, int64(length)))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(data)) != length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data, nil
+}
+
+func readVarLenString(r *bufio.Reader) (int, string, error) {
+	strLen, size, err := readSnapshotUvarint(r)
+	if err != nil {
+		return size, "", err
+	}
+	strBytes, err := readSnapshotBytes(r, strLen)
+	return size + len(strBytes), string(strBytes), err
 }
 
 func (i *Snapshot) DocumentValueReader(fields []string) (

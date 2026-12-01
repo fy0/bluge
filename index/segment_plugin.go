@@ -25,11 +25,12 @@ import (
 )
 
 type SegmentPlugin struct {
-	Type    string
-	Version uint32
-	New     func([]segment.Document, func(string, int) float32, segment.BuildOptions) (segment.Segment, uint64, error)
-	Load    func(*segment.Data) (segment.Segment, error)
-	Merge   func([]segment.Segment, []*roaring.Bitmap, int, segment.BuildOptions) segment.Merger
+	Type     string
+	Version  uint32
+	New      func([]segment.Document, func(string, int) float32, segment.BuildOptions) (segment.Segment, uint64, error)
+	Load     func(*segment.Data) (segment.Segment, error)
+	Merge    func([]segment.Segment, []*roaring.Bitmap, int, segment.BuildOptions) segment.Merger
+	Validate func(*segment.Data) error
 }
 
 func supportedSegmentTypes(supportedSegmentPlugins map[string]map[uint32]*SegmentPlugin) (rv []string) {

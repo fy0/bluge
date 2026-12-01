@@ -17,6 +17,7 @@ package zap
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -24,10 +25,11 @@ import (
 
 	index "github.com/blevesearch/bleve_index_api"
 	segment "github.com/blevesearch/scorch_segment_api/v2"
-	"github.com/golang/snappy"
 )
 
 const reflectStaticSizedocValueReader = int(unsafe.Sizeof(docValueReader{}))
+
+var errDocValueOffsets = errors.New("docvalue offsets out of bounds")
 
 type docNumTermsVisitor func(docNum uint64, terms []byte) error
 
@@ -55,6 +57,7 @@ type docValueReader struct {
 	curChunkNum    uint64
 	chunkOffsets   []uint64
 	dvDataLoc      uint64
+	dvDataEnd      uint64
 	curChunkHeader []MetaData
 	curChunkData   []byte // compressed data cache
 	uncompressed   []byte // temp buf for snappy decompression
@@ -79,6 +82,7 @@ func (di *docValueReader) cloneInto(rv *docValueReader) *docValueReader {
 	rv.curChunkNum = math.MaxUint64
 	rv.chunkOffsets = di.chunkOffsets // immutable, so it's sharable
 	rv.dvDataLoc = di.dvDataLoc
+	rv.dvDataEnd = di.dvDataEnd
 	rv.curChunkHeader = rv.curChunkHeader[:0]
 	rv.curChunkData = nil
 	rv.uncompressed = rv.uncompressed[:0]
@@ -96,35 +100,36 @@ func (sb *SegmentBase) loadFieldDocValueReader(field string,
 		return nil, nil
 	}
 
-	var numChunks, chunkOffsetsPosition uint64
-
-	if fieldDvLocEnd-fieldDvLocStart > 16 {
-		numChunks = binary.BigEndian.Uint64(sb.mem[fieldDvLocEnd-8 : fieldDvLocEnd])
-		chunkOffsetsLen := binary.BigEndian.Uint64(sb.mem[fieldDvLocEnd-16 : fieldDvLocEnd-8])
-		chunkOffsetsPosition = (fieldDvLocEnd - 16) - chunkOffsetsLen
-
-		sb.incrementBytesRead(16)
-	} else {
+	if fieldDvLocStart > fieldDvLocEnd || fieldDvLocEnd > uint64(len(sb.mem)) || fieldDvLocEnd-fieldDvLocStart <= 16 {
 		return nil, fmt.Errorf("loadFieldDocValueReader: fieldDvLoc too small: %d-%d", fieldDvLocEnd, fieldDvLocStart)
 	}
+	offsetsEnd := fieldDvLocEnd - 16
+	chunkOffsetsLen := binary.BigEndian.Uint64(sb.mem[offsetsEnd : offsetsEnd+8])
+	numChunks := binary.BigEndian.Uint64(sb.mem[offsetsEnd+8 : fieldDvLocEnd])
+	if chunkOffsetsLen > offsetsEnd-fieldDvLocStart || numChunks > chunkOffsetsLen {
+		return nil, fmt.Errorf("invalid docvalue chunk offsets length or count")
+	}
+	offsetsStart := offsetsEnd - chunkOffsetsLen
 
 	fdvIter := &docValueReader{
 		curChunkNum:  math.MaxUint64,
 		field:        field,
 		chunkOffsets: make([]uint64, numChunks),
+		dvDataLoc:    fieldDvLocStart,
+		dvDataEnd:    offsetsStart,
 	}
 
-	var offset uint64
+	reader := newMemUvarintReader(sb.mem[offsetsStart:offsetsEnd])
+	var previous uint64
 	for i := range fdvIter.chunkOffsets {
-		loc, read := binary.Uvarint(sb.mem[chunkOffsetsPosition+offset : chunkOffsetsPosition+offset+binary.MaxVarintLen64])
-		if read <= 0 {
+		loc, err := reader.ReadUvarint()
+		if err != nil || loc < previous || loc > offsetsStart-fieldDvLocStart {
 			return nil, fmt.Errorf("corrupted chunk offset during segment load")
 		}
 		fdvIter.chunkOffsets[i] = loc
-		offset += uint64(read)
+		previous = loc
 	}
-	sb.incrementBytesRead(offset)
-	fdvIter.dvDataLoc = fieldDvLocStart
+	sb.incrementBytesRead(16 + uint64(reader.C))
 	return fdvIter, nil
 }
 
@@ -137,26 +142,35 @@ func (d *docValueReader) incrementBytesRead(val uint64) {
 }
 
 func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error {
-	destChunkDataLoc, curChunkEnd := di.dvDataLoc, di.dvDataLoc
+	if chunkNumber >= uint64(len(di.chunkOffsets)) {
+		return fmt.Errorf("docvalue chunk %d out of bounds", chunkNumber)
+	}
 	start, end := readChunkBoundary(int(chunkNumber), di.chunkOffsets)
-	if start >= end {
+	if start > end || di.dvDataLoc > di.dvDataEnd || di.dvDataEnd > uint64(len(s.mem)) || end > di.dvDataEnd-di.dvDataLoc {
+		return fmt.Errorf("docvalue chunk offsets out of bounds")
+	}
+	data := s.mem[di.dvDataLoc+start : di.dvDataLoc+end]
+	di.curChunkNum = math.MaxUint64
+	if len(data) != 0 {
+		if err := di.readDvChunk(data); err != nil {
+			return err
+		}
+	} else {
 		di.curChunkHeader = di.curChunkHeader[:0]
 		di.curChunkData = nil
-		di.curChunkNum = chunkNumber
-		di.uncompressed = di.uncompressed[:0]
-		return nil
 	}
+	di.incrementBytesRead(uint64(len(data)))
+	di.curChunkNum = chunkNumber
+	di.uncompressed = di.uncompressed[:0]
+	return nil
+}
 
-	destChunkDataLoc += start
-	curChunkEnd += end
-
-	numDocs, read := binary.Uvarint(s.mem[destChunkDataLoc : destChunkDataLoc+binary.MaxVarintLen64])
-	if read <= 0 {
-		return fmt.Errorf("failed to read the chunk")
+func (di *docValueReader) readDvChunk(data []byte) error {
+	reader := newMemUvarintReader(data)
+	numDocs, err := reader.ReadUvarint()
+	if err != nil || numDocs > uint64(reader.Len()/2) {
+		return fmt.Errorf("invalid docvalue chunk document count")
 	}
-	chunkMetaLoc := destChunkDataLoc + uint64(read)
-	di.incrementBytesRead(uint64(read))
-	offset := uint64(0)
 	if uint64(cap(di.curChunkHeader)) < numDocs {
 		di.curChunkHeader = make([]MetaData, numDocs)
 	} else {
@@ -164,10 +178,14 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 	}
 	var previousDocNum, previousOffset uint64
 	for i := range di.curChunkHeader {
-		docNumDelta, read := binary.Uvarint(s.mem[chunkMetaLoc+offset : chunkMetaLoc+offset+binary.MaxVarintLen64])
-		offset += uint64(read)
-		valueOffsetDelta, read := binary.Uvarint(s.mem[chunkMetaLoc+offset : chunkMetaLoc+offset+binary.MaxVarintLen64])
-		offset += uint64(read)
+		docNumDelta, err := reader.ReadUvarint()
+		if err != nil || docNumDelta > math.MaxUint64-previousDocNum {
+			return fmt.Errorf("invalid docvalue document delta")
+		}
+		valueOffsetDelta, err := reader.ReadUvarint()
+		if err != nil || valueOffsetDelta > math.MaxUint64-previousOffset {
+			return fmt.Errorf("invalid docvalue offset delta")
+		}
 		previousDocNum += docNumDelta
 		previousOffset += valueOffsetDelta
 		di.curChunkHeader[i] = MetaData{
@@ -176,12 +194,7 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 		}
 	}
 
-	compressedDataLoc := chunkMetaLoc + offset
-	dataLength := curChunkEnd - compressedDataLoc
-	di.incrementBytesRead(dataLength + offset)
-	di.curChunkData = s.mem[compressedDataLoc : compressedDataLoc+dataLength]
-	di.curChunkNum = chunkNumber
-	di.uncompressed = di.uncompressed[:0]
+	di.curChunkData = data[reader.C:]
 	return nil
 }
 
@@ -195,7 +208,7 @@ func (di *docValueReader) iterateAllDocValues(s *SegmentBase, visitor docNumTerm
 		if len(di.curChunkHeader) == 0 {
 			continue
 		}
-		uncompressed, err := snappy.Decode(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
+		uncompressed, err := decodeSnappy(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
 		if err != nil {
 			return err
 		}
@@ -203,6 +216,12 @@ func (di *docValueReader) iterateAllDocValues(s *SegmentBase, visitor docNumTerm
 
 		start := uint64(0)
 		for _, entry := range di.curChunkHeader {
+			if entry.DocNum >= s.numDocs {
+				return fmt.Errorf("docvalue document %d out of bounds", entry.DocNum)
+			}
+			if start > entry.DocDvOffset || entry.DocDvOffset > uint64(len(uncompressed)) {
+				return errDocValueOffsets
+			}
 			err = visitor(entry.DocNum, uncompressed[start:entry.DocDvOffset])
 			if err != nil {
 				return err
@@ -218,15 +237,18 @@ func (di *docValueReader) iterateAllDocValues(s *SegmentBase, visitor docNumTerm
 func (di *docValueReader) visitDocValues(docNum uint64,
 	visitor index.DocValueVisitor) error {
 	start, end := di.getDocValueLocs(docNum)
-	if start == end {
+	if start == 0 && end == 0 {
 		return nil
 	}
 	if len(di.uncompressed) == 0 {
 		var err error
-		di.uncompressed, err = snappy.Decode(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
+		di.uncompressed, err = decodeSnappy(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
 		if err != nil {
 			return err
 		}
+	}
+	if start > end || end > uint64(len(di.uncompressed)) {
+		return errDocValueOffsets
 	}
 	uncompressed := di.uncompressed[start:end]
 	for {
@@ -249,12 +271,15 @@ func (di *docValueReader) getDocValueLocs(docNum uint64) (uint64, uint64) {
 	if i < len(di.curChunkHeader) && di.curChunkHeader[i].DocNum == docNum {
 		return ReadDocValueBoundary(i, di.curChunkHeader)
 	}
-	return math.MaxUint64, math.MaxUint64
+	return 0, 0
 }
 
 func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 	visitor index.DocValueVisitor, dvsIn segment.DocVisitState) (
 	segment.DocVisitState, error) {
+	if localDocNum >= sb.numDocs {
+		return dvsIn, nil
+	}
 	dvs, ok := dvsIn.(*docVisitState)
 	if !ok || dvs == nil {
 		dvs = &docVisitState{}
@@ -300,7 +325,9 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 				dvs.ResetBytesRead(0)
 			}
 
-			_ = dvr.visitDocValues(localDocNum, visitor)
+			if err := dvr.visitDocValues(localDocNum, visitor); err != nil {
+				return dvs, err
+			}
 		}
 	}
 	return dvs, nil

@@ -170,12 +170,18 @@ func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 	}
 
 	if rv.includeFreqNorm {
-		rv.freqNormReader = newChunkedIntDecoder(p.sb.mem, p.freqOffset, rv.freqNormReader)
+		rv.freqNormReader, rv.initErr = newChunkedIntDecoder(p.sb.mem, p.freqOffset, rv.freqNormReader)
+		if rv.initErr != nil {
+			return rv
+		}
 		rv.incrementBytesRead(rv.freqNormReader.getBytesRead())
 	}
 
 	if rv.includeLocs {
-		rv.locReader = newChunkedIntDecoder(p.sb.mem, p.locOffset, rv.locReader)
+		rv.locReader, rv.initErr = newChunkedIntDecoder(p.sb.mem, p.locOffset, rv.locReader)
+		if rv.initErr != nil {
+			return rv
+		}
 		rv.incrementBytesRead(rv.locReader.getBytesRead())
 	}
 
@@ -230,32 +236,39 @@ func (rv *PostingsList) read(postingsOffset uint64, d *Dictionary) error {
 		return rv.init1Hit(postingsOffset)
 	}
 
-	var n uint64
-	var read int
-
-	rv.freqOffset, read = binary.Uvarint(d.sb.mem[postingsOffset+n : postingsOffset+binary.MaxVarintLen64])
-	n += uint64(read)
-
-	rv.locOffset, read = binary.Uvarint(d.sb.mem[postingsOffset+n : postingsOffset+n+binary.MaxVarintLen64])
-	n += uint64(read)
-
-	rv.impactOffset, read = binary.Uvarint(d.sb.mem[postingsOffset+n : postingsOffset+n+binary.MaxVarintLen64])
-	n += uint64(read)
-
+	if postingsOffset >= uint64(len(d.sb.mem)) {
+		return fmt.Errorf("postings offset %d out of bounds", postingsOffset)
+	}
+	reader := newMemUvarintReader(d.sb.mem[postingsOffset:])
 	var postingsLen uint64
-	postingsLen, read = binary.Uvarint(d.sb.mem[postingsOffset+n : postingsOffset+n+binary.MaxVarintLen64])
-	n += uint64(read)
-
-	roaringBytes := d.sb.mem[postingsOffset+n : postingsOffset+n+postingsLen]
-
-	rv.incrementBytesRead(n + postingsLen)
+	for _, dest := range []*uint64{&rv.freqOffset, &rv.locOffset, &rv.impactOffset, &postingsLen} {
+		value, err := reader.ReadUvarint()
+		if err != nil {
+			return fmt.Errorf("invalid postings header: %w", err)
+		}
+		*dest = value
+	}
+	roaringBytes, err := reader.readBytes(postingsLen)
+	if err != nil {
+		return fmt.Errorf("postings bitmap out of bounds: %w", err)
+	}
+	rv.incrementBytesRead(uint64(reader.C))
 
 	if rv.postings == nil {
 		rv.postings = roaring.NewBitmap()
 	}
-	_, err := rv.postings.FromBuffer(roaringBytes)
+	_, err = rv.postings.FromBuffer(roaringBytes)
 	if err != nil {
 		return fmt.Errorf("error loading roaring bitmap: %v", err)
+	}
+	if !validPostingRuns(roaringBytes) {
+		return fmt.Errorf("invalid postings bitmap run encoding")
+	}
+	if err := rv.postings.Validate(); err != nil {
+		return fmt.Errorf("invalid postings bitmap: %w", err)
+	}
+	if !rv.postings.IsEmpty() && uint64(rv.postings.Maximum()) >= d.sb.numDocs {
+		return fmt.Errorf("postings bitmap document out of bounds")
 	}
 
 	chunkSize, err := getChunkSize(d.sb.chunkMode,
@@ -271,6 +284,9 @@ func (rv *PostingsList) read(postingsOffset uint64, d *Dictionary) error {
 
 func (rv *PostingsList) init1Hit(fstVal uint64) error {
 	docNum, normBits := FSTValDecode1Hit(fstVal)
+	if docNum >= rv.sb.numDocs || normBits == 0 {
+		return fmt.Errorf("invalid single-hit posting")
+	}
 
 	rv.docNum1Hit = docNum
 	rv.normBits1Hit = normBits
@@ -287,6 +303,7 @@ type PostingsIterator struct {
 	currChunk      uint32
 	freqNormReader *chunkedIntDecoder
 	locReader      *chunkedIntDecoder
+	initErr        error
 
 	next            Posting            // reused across Next() calls
 	nextLocs        []Location         // reused across Next() calls
@@ -339,6 +356,9 @@ func (i *PostingsIterator) HasImpacts() bool {
 
 func (i *PostingsIterator) AdvanceShallow(docNum uint64) (
 	uint64, []blugeseg.Impact, bool, error) {
+	if i != nil && i.initErr != nil {
+		return 0, nil, false, i.initErr
+	}
 	if !i.HasImpacts() {
 		return 0, nil, false, nil
 	}
@@ -429,9 +449,8 @@ func (i *PostingsIterator) skipFreqNormReadHasLocs() (bool, error) {
 		return hasLocs, nil
 	}
 
-	i.freqNormReader.SkipUvarint() // Skip normBits.
-
-	return hasLocs, nil // See decodeFreqHasLocs() / hasLocs.
+	_, err = i.freqNormReader.readUvarint()
+	return hasLocs, err
 }
 
 func encodeFreqHasLocs(freq uint64, hasLocs bool) uint64 {
@@ -448,26 +467,32 @@ func decodeFreqHasLocs(freqHasLocs uint64) (uint64, bool) {
 	return freq, hasLocs
 }
 
-func (i *PostingsIterator) readLocation(l *Location) error {
-	fieldID, err := i.locReader.readUvarint()
+func (i *PostingsIterator) readLocation(reader *memUvarintReader, l *Location) error {
+	fieldID, err := reader.ReadUvarint()
 	if err != nil {
 		return fmt.Errorf("error reading location field: %v", err)
 	}
-	pos, err := i.locReader.readUvarint()
+	if fieldID >= uint64(len(i.postings.sb.fieldsInv)) {
+		return fmt.Errorf("location field ID %d out of bounds", fieldID)
+	}
+	pos, err := reader.ReadUvarint()
 	if err != nil {
 		return fmt.Errorf("error reading location pos: %v", err)
 	}
-	start, err := i.locReader.readUvarint()
+	start, err := reader.ReadUvarint()
 	if err != nil {
 		return fmt.Errorf("error reading location start: %v", err)
 	}
-	end, err := i.locReader.readUvarint()
+	end, err := reader.ReadUvarint()
 	if err != nil {
 		return fmt.Errorf("error reading location end: %v", err)
 	}
-	numArrayPos, err := i.locReader.readUvarint()
+	numArrayPos, err := reader.ReadUvarint()
 	if err != nil {
 		return fmt.Errorf("error reading location num array pos: %v", err)
+	}
+	if numArrayPos > uint64(reader.Len()) {
+		return fmt.Errorf("location array positions out of bounds")
 	}
 
 	l.field = i.postings.sb.fieldsInv[fieldID]
@@ -482,7 +507,7 @@ func (i *PostingsIterator) readLocation(l *Location) error {
 	}
 
 	for k := range l.ap {
-		ap, err := i.locReader.readUvarint()
+		ap, err := reader.ReadUvarint()
 		if err != nil {
 			return fmt.Errorf("error reading array position: %v", err)
 		}
@@ -526,44 +551,60 @@ func (i *PostingsIterator) nextAtOrAfter(atOrAfter uint64) (segment.Posting, err
 	rv.norm = math.Float32frombits(uint32(normBits))
 
 	if i.includeLocs && hasLocs {
-		if rv.freq > 0 {
-			if uint64(cap(i.nextLocs)) >= rv.freq {
-				i.nextLocs = i.nextLocs[0:rv.freq]
-			} else {
-				i.nextLocs = make([]Location, rv.freq, rv.freq*2)
-			}
-			if uint64(cap(i.nextSegmentLocs)) < rv.freq {
-				i.nextSegmentLocs = make([]segment.Location, rv.freq, rv.freq*2)
-			}
-			rv.locs = i.nextSegmentLocs[:0]
-		}
-
-		numLocsBytes, err := i.locReader.readUvarint()
-		if err != nil {
-			return nil, fmt.Errorf("error reading location numLocsBytes: %v", err)
-		}
-
-		j := 0
-		var nextLoc *Location
-		startBytesRemaining := i.locReader.Len() // # bytes remaining in the locReader
-		for startBytesRemaining-i.locReader.Len() < int(numLocsBytes) {
-			if len(i.nextLocs) > j {
-				nextLoc = &i.nextLocs[j]
-			} else {
-				nextLoc = &Location{}
-			}
-
-			err := i.readLocation(nextLoc)
-			if err != nil {
-				return nil, err
-			}
-
-			rv.locs = append(rv.locs, nextLoc)
-			j++
+		if err := i.readLocations(rv); err != nil {
+			return nil, err
 		}
 	}
-
 	return rv, nil
+}
+
+func (i *PostingsIterator) readLocationBytes() ([]byte, error) {
+	numLocsBytes, err := i.locReader.readUvarint()
+	if err != nil {
+		return nil, fmt.Errorf("error reading location numLocsBytes: %v", err)
+	}
+	data, err := i.locReader.r.readBytes(numLocsBytes)
+	if err != nil {
+		return nil, fmt.Errorf("location bytes out of bounds: %w", err)
+	}
+	return data, nil
+}
+
+func (i *PostingsIterator) readLocations(rv *Posting) error {
+	data, err := i.readLocationBytes()
+	if err != nil {
+		return err
+	}
+	const minLocationBytes = 5
+	count := min(rv.freq, uint64(len(data)/minLocationBytes))
+	if uint64(cap(i.nextLocs)) < count {
+		i.nextLocs = make([]Location, count)
+	} else {
+		i.nextLocs = i.nextLocs[:count]
+	}
+	if uint64(cap(i.nextSegmentLocs)) < count {
+		i.nextSegmentLocs = make([]segment.Location, 0, count)
+	}
+	rv.locs = i.nextSegmentLocs[:0]
+	reader := newMemUvarintReader(data)
+	for reader.Len() > 0 {
+		var nextLoc *Location
+		if len(rv.locs) < len(i.nextLocs) {
+			nextLoc = &i.nextLocs[len(rv.locs)]
+		} else {
+			nextLoc = &Location{}
+		}
+		remaining := reader.Len()
+		if err := i.readLocation(reader, nextLoc); err != nil {
+			return err
+		}
+		if reader.Len() >= remaining {
+			return fmt.Errorf("location decoder did not advance")
+		}
+		rv.locs = append(rv.locs, nextLoc)
+	}
+	i.nextSegmentLocs = rv.locs
+	return nil
 }
 
 func (i *PostingsIterator) nextSingleHit(atOrAfter uint64) (uint64, bool, error) {
@@ -579,6 +620,12 @@ func (i *PostingsIterator) nextSingleHit(atOrAfter uint64) (uint64, bool, error)
 }
 
 func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, error) {
+	if i.initErr != nil {
+		return 0, false, i.initErr
+	}
+	if atOrAfter > math.MaxUint32 {
+		return 0, false, nil
+	}
 	if i.normBits1Hit != 0 {
 		return i.nextSingleHit(atOrAfter)
 	}
@@ -594,7 +641,10 @@ func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, 
 	if i.postings.postings == i.ActualBM {
 		return i.nextDocNumAtOrAfterClean(atOrAfter)
 	}
+	return i.nextDocNumAtOrAfterFiltered(atOrAfter)
+}
 
+func (i *PostingsIterator) nextDocNumAtOrAfterFiltered(atOrAfter uint64) (uint64, bool, error) {
 	if i.postings.chunkSize == 0 {
 		return 0, false, ErrChunkSizeZero
 	}
@@ -665,21 +715,21 @@ func (i *PostingsIterator) nextBytes() (
 	}
 
 	endFreqNorm := i.freqNormReader.remainingLen()
-	bytesFreqNorm = i.freqNormReader.readBytes(startFreqNorm, endFreqNorm)
+	bytesFreqNorm, err = i.freqNormReader.readBytes(startFreqNorm, endFreqNorm)
+	if err != nil {
+		return 0, 0, 0, nil, nil, err
+	}
 
 	if hasLocs {
 		startLoc := i.locReader.remainingLen()
-
-		numLocsBytes, err := i.locReader.readUvarint()
-		if err != nil {
-			return 0, 0, 0, nil, nil,
-				fmt.Errorf("error reading location nextBytes numLocs: %v", err)
+		if _, err := i.readLocationBytes(); err != nil {
+			return 0, 0, 0, nil, nil, err
 		}
-
-		i.locReader.SkipBytes(int(numLocsBytes))
-
 		endLoc := i.locReader.remainingLen()
-		bytesLoc = i.locReader.readBytes(startLoc, endLoc)
+		bytesLoc, err = i.locReader.readBytes(startLoc, endLoc)
+		if err != nil {
+			return 0, 0, 0, nil, nil, err
+		}
 	}
 
 	return docNum, freq, normBits, bytesFreqNorm, bytesLoc, nil
@@ -788,12 +838,8 @@ func (i *PostingsIterator) currChunkNext(nChunk uint32) error {
 	}
 
 	if i.includeLocs && hasLocs {
-		numLocsBytes, err := i.locReader.readUvarint()
-		if err != nil {
-			return fmt.Errorf("error reading location numLocsBytes: %v", err)
-		}
-
-		i.locReader.SkipBytes(int(numLocsBytes))
+		_, err := i.readLocationBytes()
+		return err
 	}
 
 	return nil

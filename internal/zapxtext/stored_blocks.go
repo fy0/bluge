@@ -102,21 +102,32 @@ func (w *storedBlockWriter) Close() (uint64, error) {
 	return storedIndexOffset, nil
 }
 
-func (sb *SegmentBase) storedBlockBounds(blockNum uint64) (uint64, uint64) {
+func (sb *SegmentBase) storedBlockBounds(blockNum uint64) (uint64, uint64, error) {
+	blocks := storedBlockCount(sb.numDocs)
+	limit := uint64(len(sb.mem))
+	if blockNum >= blocks || sb.storedIndexOffset > limit || blocks > (limit-sb.storedIndexOffset)/8 {
+		return 0, 0, fmt.Errorf("stored block index out of bounds")
+	}
 	indexPos := sb.storedIndexOffset + 8*blockNum
 	start := binary.BigEndian.Uint64(sb.mem[indexPos : indexPos+8])
-	if blockNum+1 == storedBlockCount(sb.numDocs) {
-		return start, sb.storedIndexOffset
+	end := sb.storedIndexOffset
+	if blockNum+1 < blocks {
+		end = binary.BigEndian.Uint64(sb.mem[indexPos+8 : indexPos+16])
 	}
-	end := binary.BigEndian.Uint64(sb.mem[indexPos+8 : indexPos+16])
-	return start, end
+	if start > end || end > sb.storedIndexOffset {
+		return 0, 0, fmt.Errorf("stored block %d offsets out of bounds", blockNum)
+	}
+	return start, end, nil
 }
 
 func (sb *SegmentBase) getDocStoredMetaAndData(vdc *visitDocumentCtx, docNum uint64) ([]byte, []byte, error) {
 	blockNum := docNum / storedBlockSize
 	if vdc.segment != sb || vdc.blockNum != blockNum {
-		start, end := sb.storedBlockBounds(blockNum)
-		decoded, err := snappy.Decode(vdc.buf[:cap(vdc.buf)], sb.mem[start:end])
+		start, end, err := sb.storedBlockBounds(blockNum)
+		if err != nil {
+			return nil, nil, err
+		}
+		decoded, err := decodeSnappy(vdc.buf[:cap(vdc.buf)], sb.mem[start:end])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -130,6 +141,9 @@ func (sb *SegmentBase) getDocStoredMetaAndData(vdc *visitDocumentCtx, docNum uin
 		return nil, nil, fmt.Errorf("invalid stored block header length")
 	}
 	headerStart := uint64(n)
+	if headerLen > uint64(len(vdc.buf))-headerStart {
+		return nil, nil, fmt.Errorf("stored block header out of bounds")
+	}
 	recordsStart := headerStart + headerLen
 	header := vdc.buf[headerStart:recordsStart]
 	withinBlock := docNum % storedBlockSize
@@ -144,6 +158,9 @@ func (sb *SegmentBase) getDocStoredMetaAndData(vdc *visitDocumentCtx, docNum uin
 		headerPos += uint64(read)
 		recordStart = recordEnd
 		recordEnd = end
+		if recordStart > recordEnd || recordEnd > uint64(len(vdc.buf))-recordsStart {
+			return nil, nil, fmt.Errorf("stored record out of bounds")
+		}
 	}
 
 	record := vdc.buf[recordsStart+recordStart : recordsStart+recordEnd]
@@ -152,6 +169,9 @@ func (sb *SegmentBase) getDocStoredMetaAndData(vdc *visitDocumentCtx, docNum uin
 		return nil, nil, fmt.Errorf("invalid stored metadata length")
 	}
 	metaStart := uint64(read)
+	if metaLen > uint64(len(record))-metaStart {
+		return nil, nil, fmt.Errorf("stored metadata out of bounds")
+	}
 	dataStart := metaStart + metaLen
 	return record[metaStart:dataStart], record[dataStart:], nil
 }

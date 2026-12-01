@@ -136,6 +136,19 @@ func persistStoredFieldValues(fieldID int,
 
 func InitSegmentBase(mem []byte, memCRC uint32, chunkMode uint32, numDocs uint64,
 	storedIndexOffset uint64, sectionsIndexOffset uint64) (*SegmentBase, error) {
+	if chunkMode != DefaultChunkMode {
+		return nil, fmt.Errorf("unsupported segment chunk mode %d", chunkMode)
+	}
+	if numDocs > math.MaxUint32 {
+		return nil, fmt.Errorf("too many segment documents: %d", numDocs)
+	}
+	limit := uint64(len(mem))
+	if sectionsIndexOffset >= limit || storedIndexOffset > limit {
+		return nil, fmt.Errorf("segment index offset out of bounds")
+	}
+	if storedBlockCount(numDocs) > (limit-storedIndexOffset)/8 {
+		return nil, fmt.Errorf("stored block index out of bounds")
+	}
 	sb := &SegmentBase{
 		mem:                 mem,
 		memCRC:              memCRC,

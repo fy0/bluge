@@ -32,7 +32,10 @@ func TestChunkedIntCoderAdaptiveCompression(t *testing.T) {
 
 	// Offset zero is the on-disk sentinel for an absent integer stream.
 	stored := append([]byte{0}, compressed...)
-	decoder := newChunkedIntDecoder(stored, 1, nil)
+	decoder, err := newChunkedIntDecoder(stored, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := decoder.loadChunk(0); err != nil {
 		t.Fatal(err)
 	}
@@ -108,10 +111,11 @@ func TestChunkedIntCoderSparseChunks(t *testing.T) {
 
 func checkIntChunks(t *testing.T, data []byte, chunks [][]byte) {
 	t.Helper()
-	// Offset zero means absent; pad the tail for the decoder's varint lookahead.
 	stored := append([]byte{0}, data...)
-	stored = append(stored, make([]byte, binary.MaxVarintLen64)...)
-	decoder := newChunkedIntDecoder(stored, 1, nil)
+	decoder, err := newChunkedIntDecoder(stored, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(decoder.chunkOffsets) != len(chunks) {
 		t.Fatalf("got %d chunks, want %d", len(decoder.chunkOffsets), len(chunks))
 	}

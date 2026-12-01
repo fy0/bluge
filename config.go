@@ -69,6 +69,11 @@ func (config Config) WithNumAnalysisWorkers(n int) Config {
 	return config
 }
 
+func (config Config) WithValidateSegmentCRC(validate bool) Config {
+	config.indexConfig = config.indexConfig.WithValidateSegmentCRC(validate)
+	return config
+}
+
 func (config Config) WithMaxConcurrentBatches(n int) Config {
 	config.maxConcurrentBatches = n
 	return config

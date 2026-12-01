@@ -88,6 +88,7 @@ type Config struct {
 	MemoryPressurePauseThreshold int
 
 	ValidateSnapshotCRC bool
+	ValidateSegmentCRC  bool
 
 	virtualFields map[string][]segment.Field
 }
@@ -141,6 +142,11 @@ func (config Config) WithSegmentPlugin(plugin *SegmentPlugin) Config {
 		config.supportedSegmentPlugins[plugin.Type] = map[uint32]*SegmentPlugin{}
 	}
 	config.supportedSegmentPlugins[plugin.Type][plugin.Version] = plugin
+	return config
+}
+
+func (config Config) WithValidateSegmentCRC(validate bool) Config {
+	config.ValidateSegmentCRC = validate
 	return config
 }
 
@@ -249,11 +255,12 @@ func defaultConfig() Config {
 	}
 
 	rv.WithSegmentPlugin(&SegmentPlugin{
-		Type:    zapxbluge.Type,
-		Version: zapxbluge.Version,
-		New:     zapxbluge.New,
-		Load:    zapxbluge.Load,
-		Merge:   zapxbluge.Merge,
+		Type:     zapxbluge.Type,
+		Version:  zapxbluge.Version,
+		New:      zapxbluge.New,
+		Load:     zapxbluge.Load,
+		Merge:    zapxbluge.Merge,
+		Validate: zapxbluge.Validate,
 	})
 
 	return rv

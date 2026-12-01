@@ -51,33 +51,21 @@ func (c *countHashWriter) Sum32() uint32 {
 	return c.crc
 }
 
-// countHashWriter is a wrapper around a Reader which counts the number of
-// bytes which have been read and computes a crc32 hash
 type countHashReader struct {
 	r   io.Reader
 	crc uint32
-	n   int
 }
 
-// newCountHashReader returns a countHashReader which wraps the provided Reader
 func newCountHashReader(r io.Reader) *countHashReader {
 	return &countHashReader{r: r}
 }
 
-// Read reads from the wrapped reader, counts the bytes and updates the hash
-func (c *countHashReader) Read(p []byte) (n int, err error) {
-	n, err = c.r.Read(p)
-	c.n += n
+func (c *countHashReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
 	c.crc = crc32.Update(c.crc, crc32.IEEETable, p[:n])
 	return n, err
 }
 
-// Count returns the number of bytes written
-func (c *countHashReader) Count() int {
-	return c.n
-}
-
-// Sum32 returns the CRC-32 hash of the content written to this writer
 func (c *countHashReader) Sum32() uint32 {
 	return c.crc
 }

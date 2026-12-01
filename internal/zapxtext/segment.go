@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -198,89 +199,98 @@ func (sb *SegmentBase) incrementBytesRead(val uint64) {
 
 func (sb *SegmentBase) loadFields() error {
 	pos := sb.sectionsIndexOffset
-
-	if pos == 0 {
-		return fmt.Errorf("no sections index present")
+	if pos >= uint64(len(sb.mem)) {
+		return fmt.Errorf("sections index out of bounds")
 	}
-
-	seek := pos + binary.MaxVarintLen64
-	if seek > uint64(len(sb.mem)) {
-		seek = uint64(len(sb.mem))
+	numFields, size := binary.Uvarint(sb.mem[pos:])
+	if size <= 0 {
+		return fmt.Errorf("invalid field count")
 	}
-
-	numFields, sz := binary.Uvarint(sb.mem[pos:seek])
-	pos += uint64(sz)
-	sb.incrementBytesRead(uint64(sz))
-
-	var fieldID uint64
-	for fieldID < numFields {
+	pos += uint64(size)
+	if numFields > math.MaxUint16 || numFields > (uint64(len(sb.mem))-pos)/8 {
+		return fmt.Errorf("field count %d out of bounds", numFields)
+	}
+	sb.incrementBytesRead(uint64(size) + 8*numFields)
+	for fieldID := uint64(0); fieldID < numFields; fieldID++ {
 		addr := binary.BigEndian.Uint64(sb.mem[pos : pos+8])
-		sb.incrementBytesRead(8)
-
-		fieldSectionMap, err := sb.loadField(uint16(fieldID), addr)
+		pos += 8
+		end := sb.sectionsIndexOffset
+		if fieldID+1 < numFields {
+			end = binary.BigEndian.Uint64(sb.mem[pos : pos+8])
+		}
+		fieldSectionMap, err := sb.loadField(uint16(fieldID), addr, end)
 		if err != nil {
 			return err
 		}
-
 		sb.fieldsSectionsMap = append(sb.fieldsSectionsMap, fieldSectionMap)
-
-		fieldID++
-		pos += 8
 	}
 
 	return nil
 }
 
-func (sb *SegmentBase) loadField(fieldID uint16, pos uint64) ([]uint64, error) {
-	if pos == 0 {
-		return nil, nil
+func (sb *SegmentBase) loadField(fieldID uint16, pos, end uint64) ([]uint64, error) {
+	if pos >= end || end > sb.sectionsIndexOffset {
+		return nil, fmt.Errorf("field offset %d out of bounds", pos)
 	}
 
-	fieldStartPos := pos // to track the number of bytes read
-	fieldNameLen, sz := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-	pos += uint64(sz)
-
-	fieldName := sb.mem[pos : pos+fieldNameLen]
-	pos += fieldNameLen
-
-	fieldOptions, sz := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-	pos += uint64(sz)
-
-	sb.fieldsInv = append(sb.fieldsInv, string(fieldName))
-	sb.fieldsMap[string(fieldName)] = fieldID + 1
-	sb.fieldsOptions[string(fieldName)] = index.FieldIndexingOptions(fieldOptions)
-
-	fieldNumSections, sz := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-	if sz <= 0 {
-		return nil, fmt.Errorf("invalid section count for field %q", fieldName)
+	reader := newMemUvarintReader(sb.mem[pos:end])
+	fieldNameLen, err := reader.ReadUvarint()
+	if err != nil {
+		return nil, fmt.Errorf("invalid field name length: %w", err)
 	}
-	pos += uint64(sz)
-	fieldSectionMap := make([]uint64, NumSections)
-	for sectionIdx := uint64(0); sectionIdx < fieldNumSections; sectionIdx++ {
-		fieldSectionType := binary.BigEndian.Uint16(sb.mem[pos : pos+2])
-		pos += 2
-		fieldSectionAddr := binary.BigEndian.Uint64(sb.mem[pos : pos+8])
-		pos += 8
-		fieldSectionMap[fieldSectionType] = fieldSectionAddr
+	fieldName, err := reader.readBytes(fieldNameLen)
+	if err != nil {
+		return nil, fmt.Errorf("invalid field name: %w", err)
 	}
-
-	documentCount, sz := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-	if sz <= 0 {
+	fieldOptions, err := reader.ReadUvarint()
+	if err != nil {
+		return nil, fmt.Errorf("invalid options for field %q: %w", fieldName, err)
+	}
+	fieldSectionMap, err := readFieldSections(reader)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sections for field %q: %w", fieldName, err)
+	}
+	documentCount, err := reader.ReadUvarint()
+	if err != nil {
 		return nil, fmt.Errorf("invalid document count for field %q", fieldName)
 	}
-	pos += uint64(sz)
-	sumTotalTermFrequency, sz := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-	if sz <= 0 {
+	sumTotalTermFrequency, err := reader.ReadUvarint()
+	if err != nil {
 		return nil, fmt.Errorf("invalid total term frequency for field %q", fieldName)
 	}
-	pos += uint64(sz)
+	name := string(fieldName)
+	sb.fieldsInv = append(sb.fieldsInv, name)
+	sb.fieldsMap[name] = fieldID + 1
+	sb.fieldsOptions[name] = index.FieldIndexingOptions(fieldOptions)
 	sb.fieldStats = append(sb.fieldStats, fieldStats{
 		documentCount:         documentCount,
 		sumTotalTermFrequency: sumTotalTermFrequency,
 	})
 
-	sb.incrementBytesRead((pos - fieldStartPos) + fieldNameLen)
+	sb.incrementBytesRead(uint64(reader.C) + fieldNameLen)
 	return fieldSectionMap, nil
+}
+
+func readFieldSections(reader *memUvarintReader) ([]uint64, error) {
+	const entrySize = 2 + 8
+	count, err := reader.ReadUvarint()
+	if err != nil || count > NumSections {
+		return nil, fmt.Errorf("invalid section count")
+	}
+	entries, err := reader.readBytes(count * entrySize)
+	if err != nil {
+		return nil, err
+	}
+	sections := make([]uint64, NumSections)
+	for len(entries) != 0 {
+		sectionType := binary.BigEndian.Uint16(entries)
+		if sectionType >= NumSections {
+			return nil, fmt.Errorf("invalid field section type %d", sectionType)
+		}
+		sections[sectionType] = binary.BigEndian.Uint64(entries[2:entrySize])
+		entries = entries[entrySize:]
+	}
+	return sections, nil
 }
 
 func (sb *SegmentBase) Dictionary(field string) (segment.TermDictionary, error) {
@@ -303,11 +313,10 @@ func (sb *SegmentBase) dictionary(field string) (rv *Dictionary, err error) {
 			field:   field,
 			fieldID: fieldIDPlus1 - 1,
 		}
-		for i := 0; i < 2; i++ {
-			_, n := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
-			pos += uint64(n)
+		dictLoc, err := sb.dictionaryLocation(pos)
+		if err != nil {
+			return nil, fmt.Errorf("dictionary for field %s: %w", field, err)
 		}
-		dictLoc, _ := binary.Uvarint(sb.mem[pos : pos+binary.MaxVarintLen64])
 		fst, bytesRead, err := sb.invIndexCache.loadOrCreate(rv.fieldID, sb.mem[dictLoc:])
 		if err != nil {
 			return nil, fmt.Errorf("dictionary for field %s err: %v", field, err)
@@ -361,6 +370,9 @@ func (sb *SegmentBase) visitStoredFields(vdc *visitDocumentCtx, num uint64,
 			if err != nil {
 				return err
 			}
+			if field >= uint64(len(sb.fieldsInv)) {
+				return fmt.Errorf("stored field ID %d out of bounds", field)
+			}
 			offset, err := binary.ReadUvarint(&vdc.reader)
 			if err != nil {
 				return err
@@ -368,6 +380,9 @@ func (sb *SegmentBase) visitStoredFields(vdc *visitDocumentCtx, num uint64,
 			l, err := binary.ReadUvarint(&vdc.reader)
 			if err != nil {
 				return err
+			}
+			if offset > uint64(len(uncompressed)) || l > uint64(len(uncompressed))-offset {
+				return fmt.Errorf("stored field value out of bounds")
 			}
 			value := uncompressed[offset : offset+l]
 			keepGoing = visitor(sb.fieldsInv[field], byte('t'), value, nil)
@@ -394,7 +409,7 @@ func (sb *SegmentBase) DocID(num uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if field != 0 {
+	if field != 0 || field >= uint64(len(sb.fieldsInv)) {
 		return nil, fmt.Errorf("stored _id field missing for doc %d", num)
 	}
 	offset, err := binary.ReadUvarint(&vdc.reader)
@@ -404,6 +419,9 @@ func (sb *SegmentBase) DocID(num uint64) ([]byte, error) {
 	l, err := binary.ReadUvarint(&vdc.reader)
 	if err != nil {
 		return nil, err
+	}
+	if offset > uint64(len(uncompressed)) || l > uint64(len(uncompressed))-offset {
+		return nil, fmt.Errorf("stored document ID out of bounds")
 	}
 	idFieldVal := append([]byte(nil), uncompressed[offset:offset+l]...)
 
@@ -421,6 +439,9 @@ func (sb *SegmentBase) DocNumbers(ids []string) (*roaring.Bitmap, error) {
 		idDict, err := sb.dictionary("_id")
 		if err != nil {
 			return nil, err
+		}
+		if idDict == nil {
+			return rv, nil
 		}
 
 		postingsList := emptyPostingsList
@@ -509,11 +530,26 @@ func (s *Segment) DictAddr(field string) (uint64, error) {
 	if dictStart == 0 {
 		return 0, fmt.Errorf("no dictionary for field '%s'", field)
 	}
-	for i := 0; i < 2; i++ {
-		_, n := binary.Uvarint(s.mem[dictStart : dictStart+binary.MaxVarintLen64])
-		dictStart += uint64(n)
+	return s.dictionaryLocation(dictStart)
+}
+
+func (sb *SegmentBase) dictionaryLocation(pos uint64) (uint64, error) {
+	if pos >= uint64(len(sb.mem)) {
+		return 0, fmt.Errorf("dictionary section offset %d out of bounds", pos)
 	}
-	dictLoc, _ := binary.Uvarint(s.mem[dictStart : dictStart+binary.MaxVarintLen64])
+	reader := newMemUvarintReader(sb.mem[pos:])
+	for entry := 0; entry < 2; entry++ {
+		if _, err := reader.ReadUvarint(); err != nil {
+			return 0, err
+		}
+	}
+	dictLoc, err := reader.ReadUvarint()
+	if err != nil {
+		return 0, err
+	}
+	if dictLoc >= uint64(len(sb.mem)) {
+		return 0, fmt.Errorf("dictionary offset %d out of bounds", dictLoc)
+	}
 	return dictLoc, nil
 }
 
@@ -523,11 +559,15 @@ func (sb *SegmentBase) loadDvReaders() error {
 	}
 	readers := make([]*docValueReader, len(sb.fieldsInv))
 	sb.fieldDvReaders[SectionInvertedTextIndex] = readers
+	var previousEnd uint64
 	for fieldID, sections := range sb.fieldsSectionsMap {
 		field := sb.fieldsInv[fieldID]
 		pos := sections[SectionInvertedTextIndex]
 		if pos == 0 || !sb.fieldsOptions[field].IncludeDocValues() {
 			continue
+		}
+		if pos >= uint64(len(sb.mem)) {
+			return fmt.Errorf("docvalue section offset %d out of bounds", pos)
 		}
 		start, n := binary.Uvarint(sb.mem[pos:])
 		if n <= 0 {
@@ -537,12 +577,16 @@ func (sb *SegmentBase) loadDvReaders() error {
 		if m <= 0 {
 			return fmt.Errorf("invalid docvalue end")
 		}
+		if start != fieldNotUninverted && (start < previousEnd || end > pos) {
+			return fmt.Errorf("docvalue section %q overlaps another section", field)
+		}
 		sb.incrementBytesRead(uint64(n + m))
 		reader, err := sb.loadFieldDocValueReader(field, start, end)
 		if err != nil {
 			return err
 		}
 		if reader != nil {
+			previousEnd = end
 			readers[fieldID] = reader
 			sb.fieldDvNames = append(sb.fieldDvNames, field)
 		}
