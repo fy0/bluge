@@ -913,6 +913,7 @@ type MatchQuery struct {
 	prefix    int
 	fuzziness int
 	operator  MatchQueryOperator
+	minShould int
 }
 
 // NewMatchQuery creates a Query for matching text.
@@ -988,10 +989,24 @@ func (q *MatchQuery) Operator() MatchQueryOperator {
 	return q.operator
 }
 
+// SetMinShould sets the minimum number of matching tokens for MatchQueryOperatorOr.
+// Values <= 0 are treated as 1. MatchQueryOperatorAnd always requires all tokens.
+// With a minimum greater than 1, OR uses a regular DisjunctionSearcher instead of Block-Max WAND.
+func (q *MatchQuery) SetMinShould(min int) *MatchQuery {
+	q.minShould = min
+	return q
+}
+
+// MinShould returns the configured minimum before applying the default.
+func (q *MatchQuery) MinShould() int {
+	return q.minShould
+}
+
 func (q *MatchQuery) Searcher(i search.Reader, options search.SearcherOptions) (search.Searcher, error) {
 	if q.operator != MatchQueryOperatorOr && q.operator != MatchQueryOperatorAnd {
 		return nil, fmt.Errorf("unhandled operator %d", q.operator)
 	}
+	minShould := max(q.minShould, 1)
 
 	field := q.field
 	if q.field == "" {
@@ -1008,6 +1023,9 @@ func (q *MatchQuery) Searcher(i search.Reader, options search.SearcherOptions) (
 	}
 
 	if len(tokens) > 0 {
+		if q.operator == MatchQueryOperatorOr && minShould > len(tokens) {
+			return NewMatchNoneQuery().Searcher(i, options)
+		}
 		bleveQueryNorm := q.fuzziness == 0 && usesQueryNorm(options, field)
 		if len(tokens) == 1 && q.fuzziness == 0 {
 			tq := NewTermQuery(string(tokens[0].Term))
@@ -1040,7 +1058,7 @@ func (q *MatchQuery) Searcher(i search.Reader, options search.SearcherOptions) (
 		case MatchQueryOperatorOr:
 			booleanQuery := NewBooleanQuery()
 			booleanQuery.AddShould(tqs...)
-			booleanQuery.SetMinShould(1)
+			booleanQuery.SetMinShould(minShould)
 			if !bleveQueryNorm {
 				booleanQuery.SetBoost(q.boost.Value())
 			}

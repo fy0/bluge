@@ -180,6 +180,14 @@ func (d *FileSystemDirectory) Remove(kind string, id uint64) error {
 	return d.remove(kind, id)
 }
 
+func (d *FileSystemDirectory) ItemSize(kind string, id uint64) (uint64, bool) {
+	info, err := os.Stat(filepath.Join(d.path, d.fileName(kind, id)))
+	if err != nil {
+		return 0, false
+	}
+	return uint64(info.Size()), true
+}
+
 func (d *FileSystemDirectory) Lock() error {
 	pidPath := filepath.Join(d.path, pidFilename)
 	var err error

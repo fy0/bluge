@@ -73,6 +73,10 @@ type Directory interface {
 	Unlock() error
 }
 
+type itemSizer interface {
+	ItemSize(kind string, id uint64) (uint64, bool)
+}
+
 // concurrentDirectory is implemented by bundled directories whose operations
 // are safe to call from independent offline build and merge tasks.
 type concurrentDirectory interface {

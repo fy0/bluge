@@ -241,6 +241,14 @@ func (s *Writer) fireAsyncError(err error) {
 	atomic.AddUint64(&s.stats.TotOnErrors, 1)
 }
 
+// DeletionBacklog reports pending removals if the deletion policy supports it.
+func (s *Writer) DeletionBacklog() DeletionBacklog {
+	if reporter, ok := s.deletionPolicy.(DeletionBacklogReporter); ok {
+		return reporter.Backlog()
+	}
+	return DeletionBacklog{}
+}
+
 func (s *Writer) Close() error {
 	s.closeOnce.Do(func() {
 		s.closeErr = s.close()

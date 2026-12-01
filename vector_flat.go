@@ -10,6 +10,7 @@ package bluge
 
 import (
 	"bytes"
+	"container/heap"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -122,42 +123,61 @@ func (f *flatVectorIndex) applyVectorBatch(changes []VectorChange, commit func()
 }
 
 func (f *flatVectorIndex) applyVectorBatchLocked(changes []VectorChange, commit func() error) error {
-	nextSpecs, nextVectors := maps.Clone(f.specs), maps.Clone(f.vectors)
-	applyFlatVectorChanges(nextVectors, nextSpecs, changes)
+	next := flatVectorIndex{vectors: f.vectors, specs: f.specs}
+	changed := applyFlatVectorChanges(&next, changes)
 	if err := commit(); err != nil {
 		return err
 	}
-	if err := f.persist(nextVectors, nextSpecs); err != nil {
+	if !changed {
+		return nil
+	}
+	if err := f.persist(next.vectors, next.specs); err != nil {
 		return err
 	}
-	f.vectors, f.specs = nextVectors, nextSpecs
+	f.vectors, f.specs = next.vectors, next.specs
 	return nil
 }
 
-func applyFlatVectorChanges(vectors map[string]map[Identifier]flatVectorRecord,
-	specs map[string]VectorFieldSpec, changes []VectorChange) {
-	copied := make(map[string]bool)
+func applyFlatVectorChanges(next *flatVectorIndex, changes []VectorChange) bool {
+	var copied map[string]bool
+	var specsCopied bool
+	writableRecords := func(field string) map[Identifier]flatVectorRecord {
+		if copied == nil {
+			next.vectors = maps.Clone(next.vectors)
+			copied = make(map[string]bool)
+		}
+		return writableFlatRecords(next.vectors, copied, field)
+	}
 	for _, change := range changes {
 		if change.Delete {
-			for field := range vectors {
-				if change.Field == "" || change.Field == field {
-					records := writableFlatRecords(vectors, copied, field)
-					delete(records, change.ID)
-					if len(records) == 0 {
-						delete(vectors, field)
-					}
+			for field, records := range next.vectors {
+				if change.Field != "" && change.Field != field {
+					continue
+				}
+				if _, exists := records[change.ID]; !exists {
+					continue
+				}
+				records = writableRecords(field)
+				delete(records, change.ID)
+				if len(records) == 0 {
+					delete(next.vectors, field)
 				}
 			}
 			continue
 		}
-		specs[change.Field] = VectorFieldSpec{
+		if !specsCopied {
+			next.specs = maps.Clone(next.specs)
+			specsCopied = true
+		}
+		next.specs[change.Field] = VectorFieldSpec{
 			Name: change.Field, Dims: len(change.Vector), Similarity: change.Similarity,
 		}
-		records := writableFlatRecords(vectors, copied, change.Field)
+		records := writableRecords(change.Field)
 		records[change.ID] = flatVectorRecord{
 			vector: append([]float32(nil), change.Vector...), similarity: change.Similarity,
 		}
 	}
+	return copied != nil
 }
 
 func writableFlatRecords(vectors map[string]map[Identifier]flatVectorRecord,
@@ -225,6 +245,30 @@ func (f *flatVectorIndex) SearchCandidates(field string, query []float32, k int,
 	return f.searchVectorCandidates(field, query, k, allowed)
 }
 
+type flatVectorHitHeap []VectorHit
+
+func (h flatVectorHitHeap) Len() int { return len(h) }
+
+func (h flatVectorHitHeap) Less(first, second int) bool {
+	return betterFlatVectorHit(h[second], h[first])
+}
+
+func (h flatVectorHitHeap) Swap(first, second int) { h[first], h[second] = h[second], h[first] }
+
+func (h *flatVectorHitHeap) Push(value any) { *h = append(*h, value.(VectorHit)) }
+
+func (h *flatVectorHitHeap) Pop() any {
+	last := len(*h) - 1
+	hit := (*h)[last]
+	(*h)[last] = VectorHit{}
+	*h = (*h)[:last]
+	return hit
+}
+
+func betterFlatVectorHit(first, second VectorHit) bool {
+	return first.Score > second.Score || (first.Score == second.Score && first.ID < second.ID)
+}
+
 func (f *flatVectorIndex) searchVectorCandidates(field string, query []float32, k int,
 	allowed map[Identifier]struct{}) ([]VectorHit, error) {
 	f.mu.RLock()
@@ -240,29 +284,29 @@ func (f *flatVectorIndex) searchVectorCandidates(field string, query []float32, 
 			ErrVectorInvalidDimension, field, spec.Dims, len(query))
 	}
 
-	hits := make([]VectorHit, 0, len(records))
+	hits := make(flatVectorHitHeap, 0, min(k, len(records)))
 	for id, record := range records {
 		if allowed != nil {
 			if _, ok := allowed[id]; !ok {
 				continue
 			}
 		}
-		hits = append(hits, VectorHit{
+		hit := VectorHit{
 			ID:    id,
 			Score: vectorScore(spec.Similarity, query, record.vector),
-		})
+		}
+		if len(hits) < k {
+			heap.Push(&hits, hit)
+		} else if betterFlatVectorHit(hit, hits[0]) {
+			hits[0] = hit
+			heap.Fix(&hits, 0)
+		}
 	}
 	f.mu.RUnlock()
 
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].Score == hits[j].Score {
-			return hits[i].ID < hits[j].ID
-		}
-		return hits[i].Score > hits[j].Score
+	sort.Slice(hits, func(first, second int) bool {
+		return betterFlatVectorHit(hits[first], hits[second])
 	})
-	if len(hits) > k {
-		hits = hits[:k]
-	}
 	return hits, nil
 }
 

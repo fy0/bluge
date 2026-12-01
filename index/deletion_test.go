@@ -15,9 +15,13 @@
 package index
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestDeletableEpochs(t *testing.T) {
@@ -95,5 +99,200 @@ func TestKeepNLatestTrackSegmentFiles(t *testing.T) {
 	}
 	if len(removed) != 3 || !removed[7] || !removed[8] || !removed[9] {
 		t.Fatalf("expected segments 7, 8 and 9 removed, got %v", dir.removed)
+	}
+}
+
+type backlogItemKey struct {
+	kind string
+	id   uint64
+}
+
+type backlogTestDirectory struct {
+	Directory
+	failures  map[backlogItemKey]error
+	sizes     map[backlogItemKey]uint64
+	sizeCalls int
+}
+
+func (d *backlogTestDirectory) Remove(kind string, id uint64) error {
+	return d.failures[backlogItemKey{kind, id}]
+}
+
+func (d *backlogTestDirectory) ItemSize(kind string, id uint64) (uint64, bool) {
+	d.sizeCalls++
+	size, ok := d.sizes[backlogItemKey{kind, id}]
+	return size, ok
+}
+
+func TestKeepNLatestDeletionBacklog(t *testing.T) {
+	snapshot := backlogItemKey{ItemKindSnapshot, 1}
+	orphan := backlogItemKey{ItemKindSegment, 8}
+	retained := backlogItemKey{ItemKindSegment, 7}
+	segmentErr := errors.New("segment remove failed")
+	dir := &backlogTestDirectory{
+		failures: map[backlogItemKey]error{snapshot: errors.New("snapshot remove failed"), orphan: segmentErr, retained: segmentErr},
+		sizes:    map[backlogItemKey]uint64{snapshot: 20, orphan: 30, retained: 70},
+	}
+	policy := NewKeepNLatestDeletionPolicy(1)
+	start := time.Unix(100, 0)
+	now := start
+	policy.now = func() time.Time { return now }
+	policy.Commit(&Snapshot{epoch: 1, segment: []*segmentSnapshot{{id: retained.id}}})
+	policy.TrackSegmentFiles([]uint64{retained.id, orphan.id})
+	now = start.Add(2 * time.Second)
+	policy.TrackSegmentFiles([]uint64{orphan.id})
+	policy.Commit(&Snapshot{epoch: 2, segment: []*segmentSnapshot{{id: 10}}})
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{
+		PendingSegments: 1, PendingSnapshots: 1, OldestPendingAge: 2 * time.Second,
+	})
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(5 * time.Second)
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{
+		PendingSegments: 1, PendingSnapshots: 1, PendingBytes: 50, OldestPendingAge: 5 * time.Second,
+		LastRemoveError: segmentErr.Error(),
+	})
+	if dir.sizeCalls != 2 {
+		t.Fatalf("size lookups: got %d, want 2", dir.sizeCalls)
+	}
+	now = start.Add(-time.Second)
+	if age := policy.Backlog().OldestPendingAge; age != 0 {
+		t.Fatalf("age after clock rollback: got %v, want 0", age)
+	}
+
+	now = start.Add(6 * time.Second)
+	delete(dir.failures, snapshot)
+	delete(dir.failures, orphan)
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(7 * time.Second)
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{
+		PendingSegments: 1, PendingBytes: 70, OldestPendingAge: time.Second, LastRemoveError: segmentErr.Error(),
+	})
+	delete(dir.failures, retained)
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{})
+}
+
+func TestKeepNLatestDeletionBacklogDropsReferencedSegment(t *testing.T) {
+	const id = 7
+	item := backlogItemKey{ItemKindSegment, id}
+	removeErr := errors.New("segment remove blocked")
+	dir := &backlogTestDirectory{
+		failures: map[backlogItemKey]error{item: removeErr},
+		sizes:    map[backlogItemKey]uint64{item: 20},
+	}
+	policy := NewKeepNLatestDeletionPolicy(1)
+	policy.now = func() time.Time { return time.Unix(100, 0) }
+	policy.TrackSegmentFiles([]uint64{id})
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{PendingSegments: 1, PendingBytes: 20, LastRemoveError: removeErr.Error()})
+	policy.Commit(&Snapshot{epoch: 1, segment: []*segmentSnapshot{{id: id}}})
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{})
+}
+
+func TestKeepNLatestDeletionBacklogConcurrent(t *testing.T) {
+	policy := NewKeepNLatestDeletionPolicy(1)
+	dir := &removeRecordingDirectory{}
+	work := []func(){
+		func() {
+			for id := uint64(1); id <= 100; id++ {
+				policy.Commit(&Snapshot{epoch: id, segment: []*segmentSnapshot{{id: id}}})
+			}
+		},
+		func() {
+			for id := uint64(101); id <= 200; id++ {
+				policy.TrackSegmentFiles([]uint64{id})
+			}
+		},
+		func() {
+			for range 100 {
+				if err := policy.Cleanup(dir); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+		func() {
+			for range 100 {
+				policy.Backlog()
+			}
+		},
+	}
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	workers.Add(len(work))
+	for _, run := range work {
+		go func() {
+			defer workers.Done()
+			<-start
+			run()
+		}()
+	}
+	close(start)
+	workers.Wait()
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{})
+}
+
+type backlogFileSystemDirectory struct {
+	*FileSystemDirectory
+	removeErr error
+}
+
+func (d *backlogFileSystemDirectory) Remove(string, uint64) error {
+	return d.removeErr
+}
+
+func TestFileSystemWriterDeletionBacklog(t *testing.T) {
+	const payload = "segment contents"
+	const id = 7
+	fs := NewFileSystemDirectory(t.TempDir())
+	write := directoryWriteFunc(func(w io.Writer) (int64, error) {
+		written, err := io.WriteString(w, payload)
+		return int64(written), err
+	})
+	for _, kind := range []string{ItemKindSegment, ItemKindSnapshot} {
+		if err := fs.Persist(kind, id, write, nil); err != nil {
+			t.Fatal(err)
+		}
+		if size, ok := fs.ItemSize(kind, id); !ok || size != uint64(len(payload)) {
+			t.Fatalf("%s size: got %d, %t; want %d, true", kind, size, ok, len(payload))
+		}
+	}
+	if err := fs.Remove(ItemKindSnapshot, id); err != nil {
+		t.Fatal(err)
+	}
+	if size, ok := fs.ItemSize(ItemKindSnapshot, id); ok || size != 0 {
+		t.Fatalf("missing snapshot size: got %d, %t; want 0, false", size, ok)
+	}
+	dir := &backlogFileSystemDirectory{FileSystemDirectory: fs, removeErr: errors.New("locked file")}
+	writer, err := OpenWriter(DefaultConfigWithDirectory(func() Directory { return dir }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	got := writer.DeletionBacklog()
+	if got.PendingSegments != 1 || got.PendingSnapshots != 0 || got.PendingBytes != uint64(len(payload)) ||
+		got.LastRemoveError != dir.removeErr.Error() {
+		t.Fatalf("unexpected file-system backlog: %+v", got)
+	}
+}
+
+func assertDeletionBacklog(t *testing.T, got, want DeletionBacklog) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("backlog: got %+v, want %+v", got, want)
 	}
 }

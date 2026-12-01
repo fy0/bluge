@@ -92,6 +92,17 @@ func (d *InMemoryDirectory) Remove(kind string, id uint64) error {
 	return nil
 }
 
+func (d *InMemoryDirectory) ItemSize(kind string, id uint64) (uint64, bool) {
+	d.segLock.RLock()
+	defer d.segLock.RUnlock()
+	if kind == ItemKindSegment {
+		if buf, ok := d.segments[id]; ok {
+			return uint64(buf.Len()), true
+		}
+	}
+	return 0, false
+}
+
 func (d *InMemoryDirectory) Stats() (numItems, numBytes uint64) {
 	return 0, 0
 }

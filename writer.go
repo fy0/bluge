@@ -185,6 +185,11 @@ func (w *Writer) batch(batch *index.Batch) error {
 	return w.vector.batch(batch, func() error { return w.chill.Batch(batch) })
 }
 
+// DeletionBacklog reports pending removals if the deletion policy supports it.
+func (w *Writer) DeletionBacklog() index.DeletionBacklog {
+	return w.chill.DeletionBacklog()
+}
+
 func (w *Writer) Close() error {
 	// The index's close signal is sent only after active mutations have drained.
 	// Wake admission waiters immediately, then reuse that existing drain lifecycle.

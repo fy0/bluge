@@ -40,13 +40,13 @@ func vectorChangesForBatch(batch *index.Batch) ([]VectorChange, error) {
 				iterationErr = err
 				return false
 			}
-			if operation.Kind == index.BatchOperationUpdate && operation.ID.Field() == _idField {
-				changes = append(changes, VectorChange{
-					ID:     Identifier(string(operation.ID.Term())),
-					Delete: true,
-				})
+			var oldID Identifier
+			emittedOldDelete := operation.Kind == index.BatchOperationUpdate && operation.ID.Field() == _idField
+			if emittedOldDelete {
+				oldID = Identifier(string(operation.ID.Term()))
+				changes = append(changes, VectorChange{ID: oldID, Delete: true})
 			}
-			if hasID && (operation.Kind == index.BatchOperationUpdate || hasDocVectors) {
+			if hasID && (!emittedOldDelete || docID != oldID) && (operation.Kind == index.BatchOperationUpdate || hasDocVectors) {
 				// Insert and update have replacement semantics for vectors.
 				changes = append(changes, VectorChange{ID: docID, Delete: true})
 			}

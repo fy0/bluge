@@ -14,6 +14,11 @@
 
 package index
 
+import (
+	"sync"
+	"time"
+)
+
 type DeletionPolicy interface {
 	Commit(snapshot *Snapshot)
 	Cleanup(Directory) error
@@ -28,28 +33,59 @@ type SegmentFileTracker interface {
 	TrackSegmentFiles(ids []uint64)
 }
 
+// DeletionBacklog describes items awaiting removal. PendingBytes includes only sizes measured during cleanup.
+type DeletionBacklog struct {
+	PendingSegments  int
+	PendingSnapshots int
+	PendingBytes     uint64
+	OldestPendingAge time.Duration
+	LastRemoveError  string
+}
+
+// DeletionBacklogReporter is an optional DeletionPolicy interface for reporting pending removals.
+type DeletionBacklogReporter interface {
+	Backlog() DeletionBacklog
+}
+
+type pendingDeletion struct {
+	since time.Time
+	size  uint64
+}
+
 type KeepNLatestDeletionPolicy struct {
+	mu                sync.Mutex
+	now               func() time.Time
 	n                 int
 	liveEpochs        []uint64
 	deletableEpochs   []uint64
 	liveSegments      map[uint64]map[uint64]struct{}
 	knownSegmentFiles map[uint64]struct{}
+	pendingSnapshots  map[uint64]pendingDeletion
+	pendingSegments   map[uint64]pendingDeletion
+	lastRemoveError   string
 }
 
 func NewKeepNLatestDeletionPolicy(n int) *KeepNLatestDeletionPolicy {
 	return &KeepNLatestDeletionPolicy{
+		now:               time.Now,
 		n:                 n,
 		liveSegments:      make(map[uint64]map[uint64]struct{}),
 		knownSegmentFiles: make(map[uint64]struct{}),
+		pendingSnapshots:  make(map[uint64]pendingDeletion),
+		pendingSegments:   make(map[uint64]pendingDeletion),
 	}
 }
 
 func (p *KeepNLatestDeletionPolicy) Commit(snapshot *Snapshot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	// build map of segments in this snapshot
 	snapshotSegments := make(map[uint64]struct{})
 	for _, segment := range snapshot.segment {
 		snapshotSegments[segment.id] = struct{}{}
 		p.knownSegmentFiles[segment.id] = struct{}{}
+		delete(p.pendingSegments, segment.id)
 	}
 
 	// add new epoch to the end
@@ -61,53 +97,114 @@ func (p *KeepNLatestDeletionPolicy) Commit(snapshot *Snapshot) {
 		newlyDeletable := p.liveEpochs[:len(p.liveEpochs)-p.n]
 		p.liveEpochs = p.liveEpochs[len(p.liveEpochs)-p.n:]
 		p.deletableEpochs = append(p.deletableEpochs, newlyDeletable...)
+		since := p.now()
+		for _, epoch := range newlyDeletable {
+			p.pendingSnapshots[epoch] = pendingDeletion{since: since}
+		}
 	}
+	p.clearRemoveErrorIfIdle()
 }
 
 // TrackSegmentFiles marks the provided segment file ids as known, so that
 // cleanupSegments can remove the ones not referenced by any live snapshot.
 func (p *KeepNLatestDeletionPolicy) TrackSegmentFiles(ids []uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	since := p.now()
 	for _, id := range ids {
+		if _, known := p.knownSegmentFiles[id]; known {
+			continue
+		}
 		p.knownSegmentFiles[id] = struct{}{}
+		p.pendingSegments[id] = pendingDeletion{since: since}
 	}
 }
 
 func (p *KeepNLatestDeletionPolicy) Cleanup(dir Directory) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	p.cleanupSnapshots(dir)
 	p.cleanupSegments(dir)
+	p.clearRemoveErrorIfIdle()
 	return nil
+}
+
+func (p *KeepNLatestDeletionPolicy) Backlog() DeletionBacklog {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	backlog := DeletionBacklog{
+		PendingSegments:  len(p.pendingSegments),
+		PendingSnapshots: len(p.pendingSnapshots),
+		LastRemoveError:  p.lastRemoveError,
+	}
+	now := p.now()
+	for _, pending := range [...]map[uint64]pendingDeletion{p.pendingSnapshots, p.pendingSegments} {
+		for _, item := range pending {
+			backlog.PendingBytes += item.size
+			backlog.OldestPendingAge = max(backlog.OldestPendingAge, now.Sub(item.since))
+		}
+	}
+	return backlog
 }
 
 func (p *KeepNLatestDeletionPolicy) cleanupSnapshots(dir Directory) {
 	var remainingEpochs []uint64
 	for _, deletableEpoch := range p.deletableEpochs {
-		err := dir.Remove(ItemKindSnapshot, deletableEpoch)
-		if err != nil {
+		if !p.removePendingItem(dir, p.pendingSnapshots, ItemKindSnapshot, deletableEpoch) {
 			remainingEpochs = append(remainingEpochs, deletableEpoch)
-		} else {
-			delete(p.liveSegments, deletableEpoch)
+			continue
+		}
+		segments := p.liveSegments[deletableEpoch]
+		delete(p.liveSegments, deletableEpoch)
+		since := p.now()
+		for id := range segments {
+			if !p.segmentIsLive(id) {
+				p.pendingSegments[id] = pendingDeletion{since: since}
+			}
 		}
 	}
 	p.deletableEpochs = remainingEpochs
 }
 
+func (p *KeepNLatestDeletionPolicy) segmentIsLive(id uint64) bool {
+	for _, segments := range p.liveSegments {
+		if _, exists := segments[id]; exists {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *KeepNLatestDeletionPolicy) cleanupSegments(dir Directory) {
-OUTER:
-	for segmentID := range p.knownSegmentFiles {
-		// check all of the live snapshots and see if this file is needed
-		for _, segmentInSnapshot := range p.liveSegments {
-			if _, ok := segmentInSnapshot[segmentID]; ok {
-				// segment is still in use
-				continue OUTER
+	for id := range p.pendingSegments {
+		if p.removePendingItem(dir, p.pendingSegments, ItemKindSegment, id) {
+			delete(p.knownSegmentFiles, id)
+		}
+	}
+}
+
+func (p *KeepNLatestDeletionPolicy) removePendingItem(dir Directory, pending map[uint64]pendingDeletion, kind string, id uint64) bool {
+	if err := dir.Remove(kind, id); err != nil {
+		p.lastRemoveError = err.Error()
+		item := pending[id]
+		item.size = 0
+		if sizer, ok := dir.(itemSizer); ok {
+			if size, found := sizer.ItemSize(kind, id); found {
+				item.size = size
 			}
 		}
+		pending[id] = item
+		return false
+	}
+	delete(pending, id)
+	return true
+}
 
-		// file is no longer needed by anyone
-		err := dir.Remove(ItemKindSegment, segmentID)
-		if err != nil {
-			// unable to remove, we'll try again next time
-			continue
-		}
-		delete(p.knownSegmentFiles, segmentID)
+func (p *KeepNLatestDeletionPolicy) clearRemoveErrorIfIdle() {
+	if len(p.pendingSnapshots) == 0 && len(p.pendingSegments) == 0 {
+		p.lastRemoveError = ""
 	}
 }
