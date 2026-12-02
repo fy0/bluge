@@ -31,7 +31,7 @@ the indexing and search hot paths.
 | Scenario | API or backend | Storage and lifecycle |
 |---|---|---|
 | Text search | `Writer` / `Reader` | Pure-Go BM25 indexing and search; no native library required. |
-| Segment-integrated chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; merges rebuild each segment's ANN payload. |
+| Segment-integrated chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; small segments can use exact search and larger ones use HNSW. |
 | Global sidecar ANN | `USearchVectorBackend` | One global vector index per field, persisted alongside the text index. |
 | Independent embedding models | `Collection` (experimental) | One shared BM25 corpus with named vector spaces, selected-model readers, and independent vector publication and reclamation. |
 | Exact vector baseline | `FlatVectorBackend` or Collection with `VectorStorage: "flat"` | Exact search with a cgo-free backend. |
@@ -277,14 +277,20 @@ search selection and implementation notes](docs/vector-search-selection.md) and
 the [USearch native adapter instructions](usearch-ffi/README.md) before
 deploying the ANN backend.
 
-`EmbeddedUSearchVectorBackend` is the format-integrated variant for the
-read/write knowledge-base path. It stores one serialized USearch payload and
-its local-doc mapping in the zapx vector section of each segment; it does not
-create a per-field `.usearch` sidecar. Segment merges rebuild that payload
-after applying deletes and doc-number remapping. If the native library is
-missing while opening an existing index, text search remains available and
-vector search returns `ErrVectorUnsupported`; writing new vector documents
-still requires the native artifact.
+`EmbeddedUSearchVectorBackend` stores vectors and their local-doc mapping in
+the zapx vector section, without per-field `.usearch` sidecars. Enable exact
+Flat payloads for segments below the recommended 2,048-vector threshold with
+`WithFlatThreshold(bluge.DefaultEmbeddedFlatThreshold)`; segments at or above
+the threshold use HNSW. The default threshold is zero (HNSW-only writes), but
+both formats are always readable. Flat-only snapshots need no native library;
+opening an HNSW payload without it returns `ErrVectorUnsupported`.
+
+Merges choose the output format by surviving vector count and can reuse a
+compatible HNSW graph incrementally when its base has at least 256 live vectors
+and at most 20% deletes. Queries search segments concurrently, bounded by
+`GOMAXPROCS`. For vector-heavy indexes, use
+`config.WithMergePlanOptions(bluge.DefaultEmbeddedVectorMergePlanOptions())`
+to reduce segment fan-out.
 
 For RAG ingestion, one Bluge `Document` should represent one chunk, matching
 the row model used by LanceDB and zvec. Give the chunk its own `_id`, index the
