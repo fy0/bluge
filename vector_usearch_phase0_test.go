@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -140,6 +139,7 @@ func phase0CollectionSpace(t *testing.T, c *Collection) VectorSpaceSpec {
 		records = append(records, VectorRecord{ID: revision.ID, Revision: revision.Revision, Vector: phase0Vector(pos)})
 	}
 	phase0Check(t, c.UpsertVectors(spec.ID, records))
+	phase0Check(t, c.CompactVectors(spec.ID))
 	return spec
 }
 
@@ -159,8 +159,7 @@ func phase0Collection(t *testing.T, library string, options USearchVectorOptions
 	phase0Check(t, err)
 	t.Cleanup(func() { phase0Check(t, c.Close()) })
 	spec := phase0CollectionSpace(t, c)
-	metadata, err := loadCollectionVectorMetadata(c.config, c.spaces[spec.ID])
-	phase0Check(t, err)
+	ref := c.spaces[spec.ID].active().Parts[0]
 	read := config
 	read.USearchOptions = USearchVectorOptions{}
 	phase0ReadCollection(t, read, spec, 0, phase0IDs[:]...)
@@ -169,7 +168,7 @@ func phase0Collection(t *testing.T, library string, options USearchVectorOptions
 	phase0Check(t, c.UpsertVectors(spec.ID, []VectorRecord{record}))
 	phase0Check(t, c.CompactVectors(spec.ID))
 	phase0ReadCollection(t, read, spec, 1, phase0IDs[0], phase0IDs[2])
-	return metadata.IndexSize
+	return ref.VecSize
 }
 
 func phase0ReadCollection(t *testing.T, config CollectionConfig, spec VectorSpaceSpec, axis int, ids ...Identifier) {
@@ -199,19 +198,21 @@ func TestCollectionPhase0ExclusionAndReadOnlyGeneration(t *testing.T) {
 			phase0Check(t, err)
 			defer func() { phase0Check(t, c.Close()) }()
 			spec := phase0CollectionSpace(t, c)
-			indexPath, _ := collectionGenerationFiles(collectionSpacePath(config.Path, spec.ID), c.spaces[spec.ID].Generation)
+			partID := c.spaces[spec.ID].active().Parts[0].ID
+			dir := collectionSpacePath(config.Path, spec.ID)
+			indexPath := collectionPartVecPath(dir, partID)
 			record := phase0CollectionUpdate(t, c)
 			reader, err := OpenCollectionReader(config, spec.ID)
 			phase0Check(t, err)
 			defer func() { phase0Check(t, reader.Close()) }()
-			file := phase0CheckRevisionFilter(t, reader, spec, storage == vectorBackendUSearchName)
+			files := phase0CheckRevisionFilter(t, reader, spec, storage == vectorBackendUSearchName)
 			phase0CheckConcurrentSearch(t, reader, spec)
 			phase0Check(t, c.UpsertVectors(spec.ID, []VectorRecord{record}))
 			phase0Check(t, c.CompactVectors(spec.ID))
 			_, err = os.Stat(indexPath)
 			phase0Check(t, err)
 			phase0Check(t, reader.Close())
-			if file != nil {
+			for _, file := range files {
 				if err := file.Close(); !errors.Is(err, os.ErrClosed) {
 					t.Fatalf("mapped generation file still open: %v", err)
 				}
@@ -221,35 +222,35 @@ func TestCollectionPhase0ExclusionAndReadOnlyGeneration(t *testing.T) {
 			if maintenance.RemovedGenerations != 1 {
 				t.Fatalf("old generation not reclaimed: %+v", maintenance)
 			}
-			if _, err := os.Stat(indexPath); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("old generation file was not removed: %v", err)
+			for _, path := range []string{indexPath, collectionPartMetaPath(dir, partID)} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("old generation file was not removed: %v", err)
+				}
 			}
 		})
 	}
 }
 
-func phase0CheckRevisionFilter(t *testing.T, reader *CollectionReader, spec VectorSpaceSpec, native bool) *os.File {
+func phase0CheckRevisionFilter(t *testing.T, reader *CollectionReader, spec VectorSpaceSpec, native bool) [2]*os.File {
 	t.Helper()
 	ctx := context.Background()
 	view, err := reader.vectorReader(ctx, spec.ID)
 	phase0Check(t, err)
 	filtered := view.vector.(*collectionVectorView)
-	if _, ok := filtered.excluded[phase0IDs[0]]; !ok || len(filtered.excluded) != 1 || filtered.allowed != nil {
-		t.Fatalf("want a one-ID exclusion and no allowlist, got allowed=%v excluded=%v", filtered.allowed, filtered.excluded)
+	part := filtered.parts[0]
+	key, _, ok := part.meta.Lookup([]byte(phase0IDs[0]))
+	if !ok || !collectionKeyStale(filtered.stale[0], key) || filtered.stale[0].GetCardinality() != 1 {
+		t.Fatalf("want a one-key stale bitmap, got %v", filtered.stale)
 	}
 	request := NewVectorSearchRequest(spec.Field, phase0Vector(0)).SetK(len(phase0IDs)).
 		SetFilter(NewTermQuery(phase0Selected).SetField(phase0Group))
 	hits, err := reader.SearchVectorRequest(ctx, spec.ID, request)
 	phase0Check(t, err)
 	assertVectorIDs(t, hits, phase0IDs[1])
-	if !native {
-		return nil
+	if (part.handle != nil) != native || len(part.vecMM) == 0 || len(part.meta.mm) == 0 {
+		t.Fatal("reader did not open the expected mapped part")
 	}
-	index := filtered.raw.(*usearchVectorIndex)
-	if !index.readOnly || len(index.mappedViews) != 1 || len(index.mappedViews[0].mm) == 0 {
-		t.Fatal("native reader did not open a read-only mapped view")
-	}
-	return index.mappedViews[0].file
+	return [2]*os.File{part.vecFile, part.meta.file}
 }
 
 func phase0CheckConcurrentSearch(t *testing.T, reader *CollectionReader, spec VectorSpaceSpec) {
@@ -277,9 +278,8 @@ func TestCollectionPhase0FailedViewReleasesFile(t *testing.T) {
 	defer func() { phase0Check(t, c.Close()) }()
 	spec := phase0CollectionSpace(t, c)
 	space := c.spaces[spec.ID]
-	metadata, err := loadCollectionVectorMetadata(c.config, space)
-	phase0Check(t, err)
-	indexPath, _ := collectionGenerationFiles(collectionSpacePath(config.Path, spec.ID), space.Generation)
+	ref := space.active().Parts[0]
+	indexPath := collectionPartVecPath(collectionSpacePath(config.Path, spec.ID), ref.ID)
 	valid, err := os.ReadFile(indexPath) // #nosec G703
 	phase0Check(t, err)
 	for _, test := range []struct {
@@ -290,25 +290,35 @@ func TestCollectionPhase0FailedViewReleasesFile(t *testing.T) {
 		{"empty", nil, spec.Dims, len(phase0IDs)},
 		{"not native", []byte("bad index"), spec.Dims, len(phase0IDs)},
 		{"wrong dimensions", valid, spec.Dims + 1, len(phase0IDs)},
-		{"wrong count", valid, spec.Dims, 0},
+		{"wrong count", valid, spec.Dims, len(phase0IDs) - 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "generation.usearch")
-			phase0Check(t, os.WriteFile(path, test.data, 0o600))
+			isolated := c.config
+			isolated.Path = t.TempDir()
+			dir := collectionSpacePath(isolated.Path, spec.ID)
+			phase0Check(t, os.MkdirAll(dir, 0o700))
+			path, metaPath := collectionPartVecPath(dir, ref.ID), collectionPartMetaPath(dir, ref.ID)
+			phase0Check(t, os.WriteFile(path, test.data, 0o600)) // #nosec G703
 			mismatched := space
 			mismatched.Spec.Dims = test.dims
-			stored := *metadata
-			if test.count == 0 {
-				stored.Revisions = nil
+			stored := ref
+			stored.Count, stored.VecSize = uint32(test.count), int64(len(test.data))
+			var entries []collectionMetaEntry
+			for _, id := range phase0IDs[:test.count] {
+				entries = append(entries, collectionMetaEntry{ID: id, Revision: "r"})
 			}
-			opened, err := openCollectionUSearch(c.config, mismatched, &stored, path, "")
+			var err error
+			stored.MetaSize, err = writeCollectionPartMeta(metaPath, entries)
+			phase0Check(t, err)
+			opened, err := openCollectionPart(isolated, mismatched, stored, nil)
 			if opened != nil {
 				phase0Check(t, opened.Close())
 			}
 			if opened != nil || !errors.Is(err, ErrCollectionCorrupt) {
 				t.Fatalf("invalid generation: want corruption error, got %v", err)
 			}
-			phase0Check(t, os.Remove(path)) // #nosec G703
+			phase0Check(t, os.Remove(path))     // #nosec G703
+			phase0Check(t, os.Remove(metaPath)) // #nosec G703
 		})
 	}
 }

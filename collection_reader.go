@@ -4,42 +4,30 @@
 package bluge
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"sync"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/fy0/bluge/index/lock"
 	"github.com/fy0/bluge/search"
+	"github.com/fy0/bluge/segment"
 )
 
 // Search iterators borrow this reader and must be consumed before Close.
 type CollectionReader struct {
-	mu        sync.RWMutex
-	cacheMu   sync.Mutex
-	config    CollectionConfig
-	text      *Reader
-	spaces    map[string]collectionSpace
-	views     map[string]*Reader
-	snapshots map[string]*collectionSpaceSnapshot
-	revisions map[Identifier]string
-	ids       []Identifier
-	closed    bool
-	leases    []lock.LockedFile
-}
-
-type collectionSpaceSnapshot struct {
-	base  *collectionVectorMetadata
-	delta map[Identifier]VectorRecord
-}
-
-func (s *collectionSpaceSnapshot) revision(id Identifier) string {
-	if rec, ok := s.delta[id]; ok {
-		return rec.Revision
-	}
-	return s.base.Revisions[id]
+	mu      sync.RWMutex
+	cacheMu sync.Mutex
+	config  CollectionConfig
+	text    *Reader
+	spaces  map[string]collectionSpace
+	views   map[string]*Reader
+	metas   map[string]*collectionSpaceMeta
+	closed  bool
+	leases  []lock.LockedFile
 }
 
 func OpenCollectionReader(config CollectionConfig, spaceIDs ...string) (*CollectionReader, error) {
@@ -71,54 +59,15 @@ func newCollectionReader(config CollectionConfig, text *Reader,
 	spaces map[string]collectionSpace) (*CollectionReader, error) {
 	leases, err := pinCollectionSpaces(config, spaces)
 	if err != nil {
-		return nil, errors.Join(err, text.Close())
+		return nil, errors.Join(err, text.Close(), closeCollectionLeases(leases))
 	}
 	copySpaces := make(map[string]collectionSpace, len(spaces))
 	for id, space := range spaces {
 		copySpaces[id] = space
 	}
 	return &CollectionReader{config: config, text: text, spaces: copySpaces,
-		views: make(map[string]*Reader), snapshots: make(map[string]*collectionSpaceSnapshot),
+		views: make(map[string]*Reader), metas: make(map[string]*collectionSpaceMeta),
 		leases: leases}, nil
-}
-
-func collectionRevisions(ctx context.Context, text *Reader) (map[Identifier]string, error) {
-	iterator, err := text.reader.PostingsIterator(nil, "", false, false, false)
-	if err != nil {
-		return nil, err
-	}
-	defer iterator.Close()
-	revisions := make(map[Identifier]string, iterator.Count())
-	for {
-		if err := collectionContextError(ctx); err != nil {
-			return nil, err
-		}
-		match, err := iterator.Next()
-		if err != nil {
-			return nil, err
-		}
-		if match == nil {
-			return revisions, nil
-		}
-		var id Identifier
-		var revision string
-		err = text.VisitStoredFields(match.Number(), func(name string, value []byte) bool {
-			switch name {
-			case _idField:
-				id = Identifier(value)
-			case collectionRevisionField:
-				revision = string(value)
-			}
-			return id == "" || revision == ""
-		})
-		if err != nil {
-			return nil, err
-		}
-		if id == "" || revision == "" {
-			return nil, fmt.Errorf("%w: missing document identity or revision", ErrCollectionCorrupt)
-		}
-		revisions[id] = revision
-	}
 }
 
 func (r *CollectionReader) Search(ctx context.Context, request SearchRequest) (search.DocumentMatchIterator, error) {
@@ -213,9 +162,7 @@ func (r *CollectionReader) VectorSearchPrepared(ctx context.Context, spaceID, fi
 	return view.VectorSearchPrepared(ctx, field, query, k, filter)
 }
 
-// vectorReader is called with the lifetime read lock held. Cache construction is
-// serialized independently so subsequent searches on different spaces can run together.
-func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (*Reader, error) {
+func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (_ *Reader, retErr error) {
 	if err := collectionContextError(ctx); err != nil {
 		return nil, err
 	}
@@ -224,95 +171,61 @@ func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (*R
 	if view := r.views[spaceID]; view != nil {
 		return view, nil
 	}
-	snapshot, err := r.vectorSnapshot(ctx, spaceID)
+	cached := r.metas[spaceID] != nil
+	space, meta, err := r.spaceMetaLocked(ctx, spaceID)
 	if err != nil {
 		return nil, err
 	}
-	var raw VectorIndex
-	m := snapshot.base
-	if len(m.Revisions) != 0 || m.IndexSize != 0 {
-		raw, err = openCollectionVectors(r.config, r.spaces[spaceID], m, "")
+	if !cached {
+		defer func() {
+			if retErr != nil {
+				delete(r.metas, spaceID)
+				retErr = errors.Join(retErr, meta.Close())
+			}
+		}()
+	}
+	state, err := reconcileCollectionSpace(ctx, r.text, space, meta, nil)
+	if err != nil {
+		return nil, err
+	}
+	v := &collectionVectorView{spec: space.Spec, stale: state.stale, deltaLive: state.deltaLive}
+	for pos, ref := range space.active().Parts {
+		if err := collectionContextError(ctx); err != nil {
+			return nil, errors.Join(err, v.Close())
+		}
+		part, err := openCollectionPart(r.config, space, ref, meta.parts[pos])
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, v.Close())
 		}
+		v.parts = append(v.parts, part)
 	}
-	deltaLive := make(map[Identifier][]float32)
-	deltaIDs := make(map[Identifier]struct{}, len(snapshot.delta))
-	for id, record := range snapshot.delta {
-		deltaIDs[id] = struct{}{}
-		if r.revisions[id] == record.Revision {
-			deltaLive[id] = record.Vector
-		}
-	}
-	allowed, excluded := collectionRevisionFilter(m.Revisions, r.revisions, deltaIDs)
-	view := r.text.vectorView(&collectionVectorView{spec: m.Spec, raw: raw, allowed: allowed, excluded: excluded, deltaLive: deltaLive})
+	view := r.text.vectorView(v)
 	r.views[spaceID] = view
 	return view, nil
 }
 
-func collectionRevisionFilter(stored, current map[Identifier]string,
-	overrides map[Identifier]struct{}) (allowed, excluded map[Identifier]struct{}) {
-	isLive := func(id Identifier, revision string) bool {
-		_, covered := overrides[id]
-		return !covered && current[id] == revision
-	}
-	stale := 0
-	for id, revision := range stored {
-		if !isLive(id, revision) {
-			stale++
-		}
-	}
-	if stale == 0 {
-		return nil, nil
-	}
-	live := len(stored) - stale
-	if stale < live {
-		excluded = make(map[Identifier]struct{}, stale)
-		for id, revision := range stored {
-			if !isLive(id, revision) {
-				excluded[id] = struct{}{}
-			}
-		}
-		return nil, excluded
-	}
-	allowed = make(map[Identifier]struct{}, live)
-	for id, revision := range stored {
-		if isLive(id, revision) {
-			allowed[id] = struct{}{}
-		}
-	}
-	return allowed, nil
+func (r *CollectionReader) spaceMeta(ctx context.Context, spaceID string) (collectionSpace, *collectionSpaceMeta, error) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	return r.spaceMetaLocked(ctx, spaceID)
 }
 
-func (r *CollectionReader) vectorSnapshot(ctx context.Context, spaceID string) (*collectionSpaceSnapshot, error) {
+func (r *CollectionReader) spaceMetaLocked(ctx context.Context, spaceID string) (collectionSpace, *collectionSpaceMeta, error) {
 	space, ok := r.spaces[spaceID]
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrVectorSpaceNotFound, spaceID)
+		return space, nil, fmt.Errorf("%w: %q", ErrVectorSpaceNotFound, spaceID)
 	}
-	if r.revisions == nil {
-		var err error
-		r.revisions, err = collectionRevisions(ctx, r.text)
-		if err != nil {
-			return nil, err
-		}
+	if meta := r.metas[spaceID]; meta != nil {
+		return space, meta, nil
 	}
-	if snapshot := r.snapshots[spaceID]; snapshot != nil {
-		return snapshot, nil
+	meta, err := openCollectionSpaceMeta(ctx, collectionSpacePath(r.config.Path, spaceID), space)
+	if err == nil {
+		r.metas[spaceID] = meta
 	}
-	m, err := loadCollectionVectorMetadata(r.config, space)
-	if err != nil {
-		return nil, err
-	}
-	delta, err := readCollectionDelta(collectionSpacePath(r.config.Path, spaceID), space)
-	if err != nil {
-		return nil, err
-	}
-	snapshot := &collectionSpaceSnapshot{base: m, delta: delta}
-	r.snapshots[spaceID] = snapshot
-	return snapshot, nil
+	return space, meta, err
 }
 
-// Pagination is bound to this reader's revision snapshot.
+// Pagination is bound to this reader's text snapshot.
 func (r *CollectionReader) PendingVectors(ctx context.Context, spaceID string, after Identifier, limit int) ([]DocumentRevision, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -325,33 +238,64 @@ func (r *CollectionReader) PendingVectors(ctx context.Context, spaceID string, a
 	if err := collectionContextError(ctx); err != nil {
 		return nil, err
 	}
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-	snapshot, err := r.vectorSnapshot(ctx, spaceID)
+	_, meta, err := r.spaceMeta(ctx, spaceID)
 	if err != nil {
 		return nil, err
 	}
-	if r.ids == nil {
-		r.ids = make([]Identifier, 0, len(r.revisions))
-		for id := range r.revisions {
-			r.ids = append(r.ids, id)
-		}
-		sort.Slice(r.ids, func(i, j int) bool { return r.ids[i] < r.ids[j] })
+	return pendingCollectionVectors(ctx, r.text, meta, after, limit)
+}
+
+func pendingCollectionVectors(ctx context.Context, text *Reader, meta *collectionSpaceMeta,
+	after Identifier, limit int) (_ []DocumentRevision, retErr error) {
+	var start []byte
+	if after != "" {
+		start = []byte(after)
 	}
-	result := make([]DocumentRevision, 0)
-	start := sort.Search(len(r.ids), func(i int) bool { return r.ids[i] > after })
-	for _, id := range r.ids[start:] {
-		if err := collectionContextError(ctx); err != nil {
+	iter, err := text.reader.DictionaryIterator(_idField, nil, start, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { retErr = errors.Join(retErr, iter.Close()) }()
+	result := make([]DocumentRevision, 0, min(limit, collectionRevisionBatchSize))
+	var ids [collectionRevisionBatchSize]string
+	for len(result) < limit {
+		batch, err := collectionDictionaryBatch(ctx, iter, after, ids[:0])
+		if err != nil {
 			return nil, err
 		}
-		if snapshot.revision(id) != r.revisions[id] {
-			result = append(result, DocumentRevision{ID: id, Revision: r.revisions[id]})
-			if len(result) == limit {
-				break
+		if len(batch) == 0 {
+			break
+		}
+		if err := visitCollectionRevisions(ctx, text, batch, func(pos int, revision []byte) bool {
+			id := batch[pos]
+			if revision != nil && !meta.matches(id, revision) {
+				result = append(result, DocumentRevision{ID: Identifier(id), Revision: string(revision)})
 			}
+			return len(result) < limit
+		}); err != nil {
+			return nil, err
 		}
 	}
 	return result, nil
+}
+
+func collectionDictionaryBatch(ctx context.Context, iter segment.DictionaryIterator, after Identifier, ids []string) ([]string, error) {
+	for len(ids) < cap(ids) {
+		if err := collectionContextError(ctx); err != nil {
+			return nil, err
+		}
+		entry, err := iter.Next()
+		if err != nil {
+			return nil, err
+		}
+		if entry == nil {
+			break
+		}
+		if id := entry.Term(); Identifier(id) > after {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 type VectorSpaceStatus struct {
@@ -366,38 +310,21 @@ type VectorSpaceStatus struct {
 func (r *CollectionReader) VectorStatus(ctx context.Context, spaceID string) (VectorSpaceStatus, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var status VectorSpaceStatus
 	if r.closed {
-		return status, ErrCollectionClosed
+		return VectorSpaceStatus{}, ErrCollectionClosed
 	}
 	if err := collectionContextError(ctx); err != nil {
-		return status, err
+		return VectorSpaceStatus{}, err
 	}
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-	snapshot, err := r.vectorSnapshot(ctx, spaceID)
+	space, meta, err := r.spaceMeta(ctx, spaceID)
 	if err != nil {
-		return status, err
+		return VectorSpaceStatus{}, err
 	}
-	status.Spec, status.Generation, status.Documents = snapshot.base.Spec, snapshot.base.Generation, len(r.revisions)
-	for id, revision := range snapshot.base.Revisions {
-		if _, covered := snapshot.delta[id]; !covered {
-			status.countVector(r.revisions[id] == revision)
-		}
+	state, err := reconcileCollectionSpace(ctx, r.text, space, meta, nil)
+	if err != nil {
+		return VectorSpaceStatus{}, err
 	}
-	for id, record := range snapshot.delta {
-		status.countVector(r.revisions[id] == record.Revision)
-	}
-	status.PendingVectors = status.Documents - status.ValidVectors
-	return status, nil
-}
-
-func (s *VectorSpaceStatus) countVector(live bool) {
-	if live {
-		s.ValidVectors++
-	} else {
-		s.StaleVectors++
-	}
+	return state.status, nil
 }
 
 func (r *CollectionReader) Close() error {
@@ -411,6 +338,10 @@ func (r *CollectionReader) Close() error {
 	for _, view := range r.views {
 		err = errors.Join(err, view.Close())
 	}
+	for _, meta := range r.metas {
+		err = errors.Join(err, meta.Close())
+	}
+	r.views, r.metas = nil, nil
 	return errors.Join(err, r.text.Close(), closeCollectionLeases(r.leases))
 }
 
@@ -423,17 +354,19 @@ func collectionContextError(ctx context.Context) error {
 
 type collectionVectorView struct {
 	spec      VectorSpaceSpec
-	raw       VectorIndex
-	allowed   map[Identifier]struct{}
-	excluded  map[Identifier]struct{}
+	parts     []*collectionPart
+	stale     []*roaring.Bitmap
 	deltaLive map[Identifier][]float32
 }
 
-type vectorExclusionSearcher interface {
-	searchVectorExcluded(field string, query []float32, k int, excluded map[Identifier]struct{}) ([]VectorHit, error)
+func (v *collectionVectorView) Close() error {
+	var err error
+	for _, part := range v.parts {
+		err = errors.Join(err, part.Close())
+	}
+	v.parts, v.stale, v.deltaLive = nil, nil, nil
+	return err
 }
-
-func (v *collectionVectorView) Close() error { return closeVectorIndex(v.raw) }
 
 func (v *collectionVectorView) Search(field string, query []float32, k int, filter Query) ([]VectorHit, error) {
 	if filter != nil {
@@ -447,73 +380,28 @@ func (v *collectionVectorView) SearchCandidates(field string, query []float32, k
 	if err := validateVectorQuery(query, k); err != nil {
 		return nil, err
 	}
-	return v.searchVectorCandidates(field, query, k, candidates)
-}
-
-func (v *collectionVectorView) searchVectorCandidates(field string, query []float32, k int,
-	candidates map[Identifier]struct{}) ([]VectorHit, error) {
 	if field != v.spec.Field {
 		return nil, ErrVectorFieldNotFound
 	}
 	if len(query) != v.spec.Dims {
 		return nil, ErrVectorInvalidDimension
 	}
-	if len(v.deltaLive) == 0 {
-		return v.searchBase(field, query, k, candidates)
+	hits := make(flatVectorHitHeap, 0)
+	for pos, part := range v.parts {
+		matches, err := part.search(query, k, v.stale[pos], candidates)
+		if err != nil {
+			return nil, err
+		}
+		for _, hit := range matches {
+			hits.add(hit, k)
+		}
 	}
-	base, err := v.searchBase(field, query, k, candidates)
-	if err != nil {
-		return nil, err
-	}
-	hits := append(base, v.searchDelta(query, k, candidates)...)
-	sort.Slice(hits, func(first, second int) bool {
-		return betterFlatVectorHit(hits[first], hits[second])
-	})
-	return hits[:min(len(hits), k)], nil
-}
-
-func (v *collectionVectorView) searchBase(field string, query []float32, k int,
-	candidates map[Identifier]struct{}) ([]VectorHit, error) {
-	if v.raw == nil || (v.allowed != nil && len(v.allowed) == 0) {
-		return []VectorHit{}, nil
-	}
-	if v.excluded != nil && candidates == nil {
-		return v.raw.(vectorExclusionSearcher).searchVectorExcluded(field, query, k, v.excluded)
-	}
-	return searchVectorCandidates(v.raw, field, query, k, v.liveCandidates(candidates))
-}
-
-func (v *collectionVectorView) searchDelta(query []float32, k int, candidates map[Identifier]struct{}) []VectorHit {
-	hits := make(flatVectorHitHeap, 0, min(k, len(v.deltaLive)))
 	for id, vector := range v.deltaLive {
 		if _, ok := candidates[id]; candidates != nil && !ok {
 			continue
 		}
-		hit := VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, vector)}
-		if len(hits) < k {
-			heap.Push(&hits, hit)
-		} else if betterFlatVectorHit(hit, hits[0]) {
-			hits[0] = hit
-			heap.Fix(&hits, 0)
-		}
+		hits.add(VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, vector)}, k)
 	}
-	return hits
-}
-
-func (v *collectionVectorView) liveCandidates(candidates map[Identifier]struct{}) map[Identifier]struct{} {
-	if candidates == nil {
-		return v.allowed
-	}
-	if v.allowed == nil && v.excluded == nil {
-		return candidates
-	}
-	allowed := make(map[Identifier]struct{})
-	for id := range candidates {
-		_, live := v.allowed[id]
-		_, stale := v.excluded[id]
-		if (v.allowed == nil || live) && !stale {
-			allowed[id] = struct{}{}
-		}
-	}
-	return allowed
+	sort.Slice(hits, func(left, right int) bool { return betterFlatVectorHit(hits[left], hits[right]) })
+	return hits, nil
 }

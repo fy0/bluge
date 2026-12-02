@@ -81,12 +81,12 @@ func deltaSearch(t *testing.T, r *CollectionReader, spaceID string, ids ...Ident
 	assertVectorIDs(t, hits, ids...)
 }
 
-func deltaCheckState(t *testing.T, c *Collection, generation uint64, records int) collectionSpace {
+func deltaCheckState(t *testing.T, c *Collection, generation uint64, records int) collectionGenerationState {
 	t.Helper()
-	s := c.spaces[deltaTestSpace]
-	if s.Generation != generation || s.DeltaRecords != records || (s.DeltaLength == 0) != (records == 0) {
+	s := c.spaces[deltaTestSpace].active()
+	if s.ID != generation || s.DeltaRecords != records || (s.DeltaLength == 0) != (records == 0) {
 		t.Fatalf("state = gen %d, delta records %d, bytes %d; want gen %d and %d delta records",
-			s.Generation, s.DeltaRecords, s.DeltaLength, generation, records)
+			s.ID, s.DeltaRecords, s.DeltaLength, generation, records)
 	}
 	return s
 }
@@ -96,6 +96,15 @@ func TestCollectionDeltaVisibilityAndReopen(t *testing.T) {
 		ctx := context.Background()
 		c := deltaSetup(t, cfg)
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 0, 1)}))
+		first := deltaCheckState(t, c, 1, 1)
+		if first.Parts == nil || len(first.Parts) != 0 || first.SyncedTextEpoch == 0 || c.spaces[deltaTestSpace].NextPartID != 1 {
+			t.Fatalf("cold start did not commit a Delta-only generation: %+v", first)
+		}
+		_, partID, err := collectionDiskIDs(collectionSpacePath(cfg.Path, deltaTestSpace))
+		deltaCheck(t, err)
+		if partID != 0 {
+			t.Fatal("cold start published a part")
+		}
 		before := deltaRead(t, c)
 		pending, err := before.PendingVectors(ctx, deltaTestSpace, "", 1)
 		deltaCheck(t, err)
@@ -104,13 +113,13 @@ func TestCollectionDeltaVisibilityAndReopen(t *testing.T) {
 		}
 		deltaCheck(t, before.Close())
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("b", 1, 0)}))
-		deltaCheckState(t, c, 1, 1)
+		deltaCheckState(t, c, 1, 2)
 		latest := deltaRead(t, c)
 		deltaCheckVisible(t, latest)
 		deltaCheck(t, latest.Close())
 		deltaCheck(t, c.Close())
 		c = deltaOpenWriter(t, cfg)
-		deltaCheckState(t, c, 1, 1)
+		deltaCheckState(t, c, 1, 2)
 		latest, err = OpenCollectionReader(cfg, deltaTestSpace)
 		deltaCheck(t, err)
 		t.Cleanup(func() { deltaCheck(t, latest.Close()) })
@@ -167,24 +176,26 @@ func TestCollectionDeltaSnapshotIsolation(t *testing.T) {
 		ctx := context.Background()
 		c := deltaSetup(t, cfg)
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 1, 0), deltaVector("b", 0, 1)}))
+		deltaCheck(t, c.CompactVectors(deltaTestSpace))
+		base := deltaCheckState(t, c, 2, 0)
 		r1 := deltaRead(t, c)
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", -1, 0), deltaVector("c", 1, 0)}))
-		first := deltaCheckState(t, c, 1, 2)
+		first := deltaCheckState(t, c, 2, 2)
 		r2, err := OpenCollectionReader(cfg, deltaTestSpace)
 		deltaCheck(t, err)
 		t.Cleanup(func() { deltaCheck(t, r2.Close()) })
-		if r1.spaces[deltaTestSpace].DeltaLength != 0 || r2.spaces[deltaTestSpace].DeltaLength != first.DeltaLength {
+		if r1.spaces[deltaTestSpace].active().DeltaLength != 0 || r2.spaces[deltaTestSpace].active().DeltaLength != first.DeltaLength {
 			t.Fatal("readers did not capture independent Delta lengths")
 		}
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 1, 1)}))
-		deltaCheckState(t, c, 1, 3)
+		deltaCheckState(t, c, 2, 3)
 		dir := collectionSpacePath(cfg.Path, deltaTestSpace)
-		path := collectionDeltaPath(dir, 1)
+		path := collectionDeltaPath(dir, base.ID)
 		deltaAppendGarbage(t, path)
 		sealed, err := os.ReadFile(path) // #nosec G703
 		deltaCheck(t, err)
 		deltaCheck(t, c.CompactVectors(deltaTestSpace))
-		deltaCheckState(t, c, 2, 0)
+		deltaCheckState(t, c, 3, 0)
 		got, err := os.ReadFile(path) // #nosec G703
 		deltaCheck(t, err)
 		if !bytes.Equal(got, sealed) {
@@ -205,8 +216,8 @@ func TestCollectionDeltaSnapshotIsolation(t *testing.T) {
 		if maintenance.RemovedGenerations != 1 || maintenance.RemovedFiles != 4 {
 			t.Fatalf("retirement: %+v", maintenance)
 		}
-		index, metadata := collectionGenerationFiles(dir, 1)
-		for _, old := range []string{index, metadata, path, collectionLeasePath(dir, 1)} {
+		partID := base.Parts[0].ID
+		for _, old := range []string{collectionPartVecPath(dir, partID), collectionPartMetaPath(dir, partID), path, collectionLeasePath(dir, base.ID)} {
 			if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("old generation file still present: %s: %v", old, err)
 			}
@@ -219,11 +230,15 @@ func TestCollectionDeltaStaleOverrides(t *testing.T) {
 		ctx := context.Background()
 		c := deltaSetup(t, cfg)
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 1, 0), deltaVector("c", 0, 1)}))
+		deltaCheck(t, c.CompactVectors(deltaTestSpace))
 		_, err := c.UpsertDocuments([]*Document{collectionTestDoc("a", "updated")}, "2")
 		deltaCheck(t, err)
 		updated := deltaVector("a", -1, 0)
 		updated.Revision = "2"
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{updated, deltaVector("b", 1, 0)}))
+		if deltaCheckState(t, c, 2, 2).SyncedTextEpoch != 0 {
+			t.Fatal("appending across text epochs did not invalidate the synced epoch")
+		}
 		deltaSearch(t, deltaRead(t, c), deltaTestSpace, "b", "c", "a")
 		_, err = c.UpsertDocuments([]*Document{collectionTestDoc("a", "reverted")}, "1")
 		deltaCheck(t, err)
@@ -241,7 +256,7 @@ func TestCollectionDeltaStaleOverrides(t *testing.T) {
 			t.Fatalf("stale pending: %v", pending)
 		}
 		deltaCheck(t, c.CompactVectors(deltaTestSpace))
-		deltaCheckState(t, c, 2, 0)
+		deltaCheckState(t, c, 3, 0)
 		deltaSearch(t, deltaRead(t, c), deltaTestSpace, "c")
 	})
 }
@@ -268,7 +283,7 @@ func TestCollectionDeltaCrashTailAndCorruption(t *testing.T) {
 		deltaCheck(t, VerifyCollection(ctx, cfg))
 		deltaSearch(t, deltaRead(t, c), deltaTestSpace, "b", "a")
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("c", -1, 0)}))
-		current := deltaCheckState(t, c, 1, 2)
+		current := deltaCheckState(t, c, 1, 3)
 		data, err := os.ReadFile(path) // #nosec G703
 		deltaCheck(t, err)
 		if int64(len(data)) != current.DeltaLength || !bytes.HasPrefix(data, prefix) {
@@ -305,12 +320,13 @@ func TestCollectionDeltaThresholds(t *testing.T) {
 				}
 				c := deltaSetup(t, config)
 				deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", -1, 0)}))
-				deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("b", 0, 1)}))
 				if got := deltaCheckState(t, c, 1, 1).DeltaLength; got != oneRecordLength {
 					t.Fatalf("one-frame log length = %d, want %d", got, oneRecordLength)
 				}
-				deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("c", 1, 0)}))
+				deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("b", 0, 1)}))
 				deltaCheckState(t, c, 2, 0)
+				deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("c", 1, 0)}))
+				deltaCheckState(t, c, 2, 1)
 				deltaSearch(t, deltaRead(t, c), deltaTestSpace, "c", "b", "a")
 			})
 		}
@@ -328,17 +344,15 @@ func TestCollectionDeltaCompactEmpty(t *testing.T) {
 		if err := c.CompactVectors(deltaTestSpace, "unknown"); !errors.Is(err, ErrVectorSpaceNotFound) {
 			t.Fatalf("unknown space: %v", err)
 		}
-		deltaCheckState(t, c, 1, 1)
+		deltaCheckState(t, c, 1, 2)
 		deltaCheck(t, c.CompactVectors())
 		empty := deltaCheckState(t, c, 2, 0)
-		m, err := loadCollectionVectorMetadata(c.config, empty)
-		deltaCheck(t, err)
-		if len(m.Revisions) != 0 || m.IndexSize != 0 || m.Native != nil {
-			t.Fatalf("not an empty base: %+v", m)
+		if empty.Parts == nil || len(empty.Parts) != 0 {
+			t.Fatalf("not an empty base: %+v", empty)
 		}
 		deltaCheck(t, VerifyCollection(context.Background(), cfg))
 		deltaSearch(t, deltaRead(t, c), deltaTestSpace)
-		_, err = c.UpsertDocuments([]*Document{collectionTestDoc("a", "restored")}, "1")
+		_, err := c.UpsertDocuments([]*Document{collectionTestDoc("a", "restored")}, "1")
 		deltaCheck(t, err)
 		deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 1, 0)}))
 		deltaCheckState(t, c, 2, 1)
@@ -372,7 +386,7 @@ func TestCollectionDeltaMixedSpaceStorage(t *testing.T) {
 		deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("b", 0, 1)}))
 	}
 	deltaCheck(t, c.CompactVectors("bf16"))
-	if c.spaces["flat"].DeltaRecords != 1 || c.spaces["bf16"].Generation != 2 {
+	if c.spaces["flat"].active().DeltaRecords != 2 || c.spaces["bf16"].active().ID != 2 {
 		t.Fatal("targeted compaction changed the wrong space")
 	}
 	deltaCheck(t, c.Close())
@@ -385,16 +399,16 @@ func TestCollectionDeltaMixedSpaceStorage(t *testing.T) {
 	t.Cleanup(func() { deltaCheck(t, r.Close()) })
 	for _, spec := range specs {
 		s := r.spaces[spec.ID]
-		if s.Storage != spec.Storage || s.Quantization != spec.Quantization || s.Generation != 2 || s.DeltaRecords != 0 {
+		if s.Storage != spec.Storage || s.Quantization != spec.Quantization || s.active().ID != 2 || s.active().DeltaRecords != 0 {
 			t.Fatalf("persisted space: %+v", s)
 		}
 		deltaSearch(t, r, spec.ID, "a", "b")
 	}
-	if _, ok := r.views["flat"].vector.(*collectionVectorView).raw.(*flatVectorIndex); !ok {
+	if r.views["flat"].vector.(*collectionVectorView).parts[0].handle != nil {
 		t.Fatal("flat space did not open Flat Base")
 	}
-	u, ok := r.views["bf16"].vector.(*collectionVectorView).raw.(*usearchVectorIndex)
-	if !ok || u.options.Quantization != VectorQuantizationBF16 {
+	part := r.views["bf16"].vector.(*collectionVectorView).parts[0]
+	if part.handle == nil || !usearchPayloadHeaderMatches(part.vecMM, 2, VectorCosine, VectorQuantizationBF16) {
 		t.Fatal("BF16 space did not open its native Base with persisted quantization")
 	}
 }
@@ -403,7 +417,6 @@ func TestCollectionDeltaInvalidFrames(t *testing.T) {
 	cfg := DefaultCollectionConfig(t.TempDir())
 	cfg.VectorStorage = vectorBackendFlatName
 	c := deltaSetup(t, cfg)
-	deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 0, 1)}))
 	deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("b", 1, 0)}))
 	space := deltaCheckState(t, c, 1, 1)
 	dir := collectionSpacePath(cfg.Path, deltaTestSpace)
@@ -427,7 +440,7 @@ func TestCollectionDeltaInvalidFrames(t *testing.T) {
 			tc.change(payload)
 			binary.LittleEndian.PutUint32(frame[4:8], crc32.ChecksumIEEE(payload))
 			deltaCheck(t, os.WriteFile(path, data, 0o600)) // #nosec G703
-			if _, err := readCollectionDelta(dir, space); !errors.Is(err, ErrCollectionCorrupt) {
+			if _, err := readCollectionDelta(context.Background(), dir, 2, space); !errors.Is(err, ErrCollectionCorrupt) {
 				t.Fatalf("accepted invalid frame: %v", err)
 			}
 		})
@@ -436,7 +449,7 @@ func TestCollectionDeltaInvalidFrames(t *testing.T) {
 	for _, length := range []int64{space.DeltaLength - 1, space.DeltaLength + 1, space.DeltaLength + 2} {
 		bad := space
 		bad.DeltaLength = length
-		if _, err := readCollectionDelta(dir, bad); !errors.Is(err, ErrCollectionCorrupt) {
+		if _, err := readCollectionDelta(context.Background(), dir, 2, bad); !errors.Is(err, ErrCollectionCorrupt) {
 			t.Fatalf("accepted invalid committed prefix %d: %v", length, err)
 		}
 	}
@@ -447,10 +460,12 @@ func TestCollectionDeltaAppendDoesNotReadBase(t *testing.T) {
 	cfg.VectorStorage = vectorBackendFlatName
 	c := deltaSetup(t, cfg)
 	deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 0, 1)}))
-	_, path := collectionGenerationFiles(collectionSpacePath(cfg.Path, deltaTestSpace), 1)
+	deltaCheck(t, c.CompactVectors(deltaTestSpace))
+	base := deltaCheckState(t, c, 2, 0)
+	path := collectionPartMetaPath(collectionSpacePath(cfg.Path, deltaTestSpace), base.Parts[0].ID)
 	deltaCheck(t, os.WriteFile(path, []byte("{"), 0o600)) // #nosec G703
 	deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("b", 1, 0)}))
-	deltaCheckState(t, c, 1, 1)
+	deltaCheckState(t, c, 2, 1)
 	if err := c.CompactVectors(); !errors.Is(err, ErrCollectionCorrupt) {
 		t.Fatalf("compaction ignored invalid Base metadata: %v", err)
 	}
@@ -468,6 +483,9 @@ func TestCollectionDeltaConfigValidation(t *testing.T) {
 		{ID: "bad-storage", Dims: 2, Storage: "other"},
 		{ID: "flat-quantized", Dims: 2, Storage: vectorBackendFlatName, Quantization: VectorQuantizationF32},
 		{ID: "bad-quantization", Dims: 2, Quantization: "other"},
+		{ID: "negative-segment-size", Dims: 2, SegmentMaxVectors: -1},
+		{ID: "negative-flat-threshold", Dims: 2, FlatThreshold: -1},
+		{ID: "flat-threshold", Dims: 2, Storage: vectorBackendFlatName, FlatThreshold: 2},
 	} {
 		if err := c.CreateVectorSpace(spec); err == nil {
 			t.Fatalf("accepted invalid space %+v", spec)

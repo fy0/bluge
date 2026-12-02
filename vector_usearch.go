@@ -9,28 +9,15 @@
 package bluge
 
 import (
-	"cmp"
-	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
-	"sync"
 	"unsafe"
-
-	"github.com/blevesearch/mmap-go"
-
-	"github.com/fy0/bluge/internal/fsatomic"
 )
 
 const (
-	usearchManifestVersion = uint32(1)
-	usearchTempPattern     = ".bluge-usearch-*"
-	usearchFieldFilePrefix = "field-"
-	usearchFieldFileSuffix = ".usearch"
-	usearchCompactAction   = "compact"
+	usearchTempPattern   = ".bluge-usearch-*"
+	usearchCompactAction = "compact"
 )
 
 // VectorQuantization selects the native storage type for newly created indexes.
@@ -170,211 +157,6 @@ type usearchNativeAPI interface {
 	errorMessage(handle unsafe.Pointer) string
 }
 
-type usearchManifest struct {
-	Version uint32                     `json:"version"`
-	NextKey uint64                     `json:"next_key"`
-	IDs     map[string]uint64          `json:"ids"`
-	Fields  map[string]VectorFieldSpec `json:"fields"`
-}
-
-type usearchVectorIndex struct {
-	api     usearchNativeAPI
-	root    string
-	options USearchVectorOptions
-
-	mu       sync.RWMutex
-	manifest usearchManifest
-	reverse  map[uint64]Identifier
-	indices  map[string]unsafe.Pointer
-	closed   bool
-
-	readOnly    bool
-	mappedViews []usearchMappedView
-}
-
-type usearchMappedView struct {
-	mm   mmap.MMap
-	file *os.File
-}
-
-func (v *usearchMappedView) close() error {
-	err := v.mm.Unmap()
-	return errors.Join(err, v.file.Close())
-}
-
-func newUsearchManifest() usearchManifest {
-	return usearchManifest{
-		Version: usearchManifestVersion,
-		NextKey: 1,
-		IDs:     make(map[string]uint64),
-		Fields:  make(map[string]VectorFieldSpec),
-	}
-}
-
-func (u *usearchVectorIndex) Close() error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.closed {
-		return nil
-	}
-	u.closed = true
-	for field, handle := range u.indices {
-		if handle != nil {
-			u.api.destroy(handle)
-		}
-		delete(u.indices, field)
-	}
-	var err error
-	for i := range u.mappedViews {
-		err = errors.Join(err, u.mappedViews[i].close())
-	}
-	u.mappedViews = nil
-	return err
-}
-
-var errUSearchClosed = errors.New("usearch vector index is closed")
-
-func (u *usearchVectorIndex) applyVectorBatch(changes []VectorChange, commit func() error) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.closed {
-		return errUSearchClosed
-	}
-	if u.readOnly {
-		return errors.New("usearch vector index is read-only")
-	}
-	if len(changes) == 0 {
-		return commit()
-	}
-	if _, err := mergeVectorFieldSpecs(changes, u.manifest.Fields); err != nil {
-		return err
-	}
-	if err := commit(); err != nil {
-		return err
-	}
-	batches := u.coalesceChanges(changes)
-	for _, field := range sortedMapKeys(batches) {
-		if err := u.applyFieldChanges(field, batches[field]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type usearchFieldChanges struct {
-	removals  map[uint64]struct{}
-	additions map[uint64][]float32
-	compact   bool
-}
-
-func usearchChangesFor(batches map[string]*usearchFieldChanges, field string) *usearchFieldChanges {
-	batch := batches[field]
-	if batch == nil {
-		batch = &usearchFieldChanges{
-			removals: make(map[uint64]struct{}), additions: make(map[uint64][]float32),
-		}
-		batches[field] = batch
-	}
-	return batch
-}
-
-func (u *usearchVectorIndex) coalesceChanges(changes []VectorChange) map[string]*usearchFieldChanges {
-	batches := make(map[string]*usearchFieldChanges)
-	firstNewKey := u.manifest.NextKey
-	fieldData := make(map[string]bool)
-	hasStoredVectors := func(field string) bool {
-		if present, checked := fieldData[field]; checked {
-			return present
-		}
-		handle := u.indices[field]
-		present := handle != nil && u.api.size(handle) > 0
-		fieldData[field] = present
-		return present
-	}
-	for _, change := range changes {
-		key, known := u.manifest.IDs[string(change.ID)]
-		if change.Delete {
-			if known {
-				for field := range u.manifest.Fields {
-					if change.Field == "" || change.Field == field {
-						batch := usearchChangesFor(batches, field)
-						delete(batch.additions, key)
-						if key < firstNewKey && hasStoredVectors(field) {
-							batch.removals[key] = struct{}{}
-							batch.compact = true
-						}
-					}
-				}
-			}
-			continue
-		}
-		if !known {
-			key = u.manifest.NextKey
-			u.manifest.NextKey++
-			u.manifest.IDs[string(change.ID)] = key
-			u.reverse[key] = change.ID
-		}
-		u.manifest.Fields[change.Field] = VectorFieldSpec{
-			Name: change.Field, Dims: len(change.Vector), Similarity: change.Similarity,
-		}
-		batch := usearchChangesFor(batches, change.Field)
-		if known && key < firstNewKey && hasStoredVectors(change.Field) {
-			batch.removals[key] = struct{}{}
-		}
-		batch.additions[key] = change.Vector
-	}
-	return batches
-}
-
-func (u *usearchVectorIndex) applyFieldChanges(field string, batch *usearchFieldChanges) error {
-	handle := u.indices[field]
-	spec := u.manifest.Fields[field]
-	if handle == nil {
-		handle = u.api.create(uintptr(spec.Dims), usearchMetric(spec.Similarity), usearchQuantization(u.options.Quantization),
-			uintptr(u.options.Connectivity), uintptr(u.options.ExpansionAdd), uintptr(u.options.ExpansionSearch))
-		if handle == nil {
-			return fmt.Errorf("create usearch field %q failed", field)
-		}
-		u.indices[field] = handle
-	}
-	if err := u.applyFieldRemovals(handle, batch); err != nil {
-		return err
-	}
-	if err := u.applyFieldAdditions(handle, spec.Dims, batch.additions); err != nil {
-		return err
-	}
-	return u.persistField(field, handle)
-}
-
-func (u *usearchVectorIndex) applyFieldRemovals(handle unsafe.Pointer, batch *usearchFieldChanges) error {
-	if len(batch.removals) == 0 {
-		return nil
-	}
-	if err := u.nativeStatus(handle, u.api.removeBatch(handle, sortedMapKeys(batch.removals)), "remove batch"); err != nil {
-		return err
-	}
-	if batch.compact {
-		return u.nativeStatus(handle, u.api.compact(handle), usearchCompactAction)
-	}
-	return nil
-}
-
-func (u *usearchVectorIndex) applyFieldAdditions(handle unsafe.Pointer, dims int, additions map[uint64][]float32) error {
-	if len(additions) == 0 {
-		return nil
-	}
-	if err := u.nativeStatus(handle, u.api.reserve(handle, u.api.size(handle)+len(additions)), "reserve batch"); err != nil {
-		return err
-	}
-	adder := newUSearchBatchAdder(u.api, handle, dims)
-	for _, key := range sortedMapKeys(additions) {
-		if err := adder.Add(key, additions[key]); err != nil {
-			return err
-		}
-	}
-	return adder.Flush()
-}
-
 func sortedMapKeys[K interface{ ~string | ~uint64 }, V any](values map[K]V) []K {
 	keys := make([]K, 0, len(values))
 	for key := range values {
@@ -382,10 +164,6 @@ func sortedMapKeys[K interface{ ~string | ~uint64 }, V any](values map[K]V) []K 
 	}
 	slices.Sort(keys)
 	return keys
-}
-
-func (u *usearchVectorIndex) nativeStatus(handle unsafe.Pointer, status int32, operation string) error {
-	return usearchNativeStatus(u.api, handle, status, operation)
 }
 
 func usearchNativeStatus(api usearchNativeAPI, handle unsafe.Pointer,
@@ -428,101 +206,6 @@ func usearchQuantization(quantization VectorQuantization) uint32 {
 	}
 }
 
-func (u *usearchVectorIndex) Search(field string, query []float32, k int, filter Query) ([]VectorHit, error) {
-	if filter != nil {
-		return nil, ErrVectorFilterUnsupported
-	}
-	return u.SearchCandidates(field, query, k, nil)
-}
-
-func (u *usearchVectorIndex) SearchCandidates(field string, query []float32, k int,
-	allowed map[Identifier]struct{}) ([]VectorHit, error) {
-	if err := validateVectorQuery(query, k); err != nil {
-		return nil, err
-	}
-	return u.searchVectorCandidates(field, query, k, allowed)
-}
-
-func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float32, k int,
-	allowed map[Identifier]struct{}) ([]VectorHit, error) {
-	return u.searchVectorKeys(field, query, k, allowed, nil)
-}
-
-func (u *usearchVectorIndex) searchVectorExcluded(field string, query []float32, k int,
-	excluded map[Identifier]struct{}) ([]VectorHit, error) {
-	return u.searchVectorKeys(field, query, k, nil, excluded)
-}
-
-func (u *usearchVectorIndex) searchVectorKeys(field string, query []float32, k int,
-	allowed, excluded map[Identifier]struct{}) ([]VectorHit, error) {
-	u.mu.RLock()
-	defer u.mu.RUnlock()
-	if u.closed {
-		return nil, errUSearchClosed
-	}
-	spec, ok := u.manifest.Fields[field]
-	handle := u.indices[field]
-	if !ok || handle == nil || u.api.size(handle) == 0 {
-		return nil, fmt.Errorf("%w: %q", ErrVectorFieldNotFound, field)
-	}
-	if spec.Dims != len(query) {
-		return nil, fmt.Errorf("%w: field %q has %d dimensions, got %d",
-			ErrVectorInvalidDimension, field, spec.Dims, len(query))
-	}
-	allowedKeys := u.sortedNativeKeys(allowed)
-	if allowed != nil && len(allowedKeys) == 0 {
-		return []VectorHit{}, nil
-	}
-	excludedKeys := u.sortedNativeKeys(excluded)
-	if len(excludedKeys) != 0 && len(excludedKeys) == len(u.manifest.IDs) {
-		return []VectorHit{}, nil
-	}
-	search := searchUSearch
-	if len(excludedKeys) != 0 {
-		search, allowedKeys = searchUSearchExcluded, excludedKeys
-	}
-	keys, distances, err := search(u.api, handle, query, k, allowedKeys)
-	if err != nil {
-		return nil, err
-	}
-	return u.vectorHits(spec.Similarity, keys, distances), nil
-}
-
-func (u *usearchVectorIndex) sortedNativeKeys(ids map[Identifier]struct{}) []uint64 {
-	if len(ids) == 0 {
-		return nil
-	}
-	keys := make([]uint64, 0, len(ids))
-	for id := range ids {
-		if key, exists := u.manifest.IDs[string(id)]; exists {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func (u *usearchVectorIndex) vectorHits(similarity VectorSimilarity, keys []uint64, distances []float32) []VectorHit {
-	hits := make([]VectorHit, 0, len(keys))
-	for i := range keys {
-		id, exists := u.reverse[keys[i]]
-		if !exists {
-			continue
-		}
-		hits = append(hits, VectorHit{
-			ID:    id,
-			Score: usearchScore(similarity, float64(distances[i])),
-		})
-	}
-	slices.SortFunc(hits, func(left, right VectorHit) int {
-		if order := cmp.Compare(right.Score, left.Score); order != 0 {
-			return order
-		}
-		return cmp.Compare(left.ID, right.ID)
-	})
-	return hits
-}
-
 func searchUSearch(api usearchNativeAPI, handle unsafe.Pointer, query []float32, count int,
 	allowedKeys []uint64) ([]uint64, []float32, error) {
 	return searchUSearchWithKeys(api, handle, query, count, allowedKeys, nil)
@@ -562,44 +245,4 @@ func usearchScore(similarity VectorSimilarity, distance float64) float64 {
 	default:
 		return math.Inf(-1)
 	}
-}
-
-func (u *usearchVectorIndex) persistField(field string, handle unsafe.Pointer) error {
-	tmp, err := os.CreateTemp(u.root, usearchTempPattern)
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	defer os.Remove(tmpName)
-	if err := u.nativeStatus(handle, u.api.save(handle, tmpName), "save"); err != nil {
-		return err
-	}
-	if err := syncCollectionFile(tmpName); err != nil {
-		return err
-	}
-	return fsatomic.Replace(tmpName, usearchFieldPath(u.root, field))
-}
-
-func usearchFieldPath(root, field string) string {
-	return filepath.Join(root, usearchFieldFilePrefix+escapeUsearchField(field)+usearchFieldFileSuffix)
-}
-
-func escapeUsearchField(field string) string {
-	var name strings.Builder
-	const hex = "0123456789abcdef"
-	for i := 0; i < len(field); i++ {
-		c := field[i]
-		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
-			name.WriteByte(c)
-		} else {
-			name.WriteByte('%')
-			name.WriteByte(hex[c>>4])
-			name.WriteByte(hex[c&15])
-		}
-	}
-	return name.String()
 }

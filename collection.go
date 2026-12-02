@@ -28,9 +28,10 @@ var (
 )
 
 const (
-	collectionFormatVersion = 4
-	collectionVectorField   = "embedding"
-	collectionRevisionField = "_collection_revision"
+	collectionFormatVersion                 = 5
+	DefaultCollectionMultiSegmentMaxVectors = 65536
+	collectionVectorField                   = "embedding"
+	collectionRevisionField                 = "_collection_revision"
 )
 
 type CollectionConfig struct {
@@ -95,15 +96,17 @@ func (c CollectionConfig) normalized() (CollectionConfig, error) {
 }
 
 type VectorSpaceSpec struct {
-	ID            string             `json:"id"`
-	Field         string             `json:"field"`
-	Model         string             `json:"model"`
-	ModelRevision string             `json:"model_revision"`
-	Preprocessing string             `json:"preprocessing"`
-	Dims          int                `json:"dims"`
-	Similarity    VectorSimilarity   `json:"similarity"`
-	Storage       string             `json:"storage,omitempty"`
-	Quantization  VectorQuantization `json:"quantization,omitempty"`
+	ID                string             `json:"id"`
+	Field             string             `json:"field"`
+	Model             string             `json:"model"`
+	ModelRevision     string             `json:"model_revision"`
+	Preprocessing     string             `json:"preprocessing"`
+	Dims              int                `json:"dims"`
+	Similarity        VectorSimilarity   `json:"similarity"`
+	Storage           string             `json:"storage,omitempty"`
+	Quantization      VectorQuantization `json:"quantization,omitempty"`
+	SegmentMaxVectors int                `json:"segment_max_vectors,omitempty"`
+	FlatThreshold     int                `json:"flat_threshold,omitempty"`
 }
 
 func (s VectorSpaceSpec) validate() error {
@@ -125,6 +128,9 @@ func (s VectorSpaceSpec) validate() error {
 	}
 	if !validVectorSimilarity(s.Similarity) {
 		return ErrVectorInvalidField
+	}
+	if s.SegmentMaxVectors < 0 || s.FlatThreshold < 0 {
+		return errors.New("vector part limits must not be negative")
 	}
 	return nil
 }
@@ -154,7 +160,6 @@ type Collection struct {
 	writer         *Writer
 	lock           lock.LockedFile
 	spaces         map[string]collectionSpace
-	revisions      map[Identifier]string
 	closed         bool
 	writeErr       error
 	maintenanceErr error
@@ -255,7 +260,7 @@ func (c *Collection) UpsertDocuments(documents []*Document, inputRevisions ...st
 	if len(revisions) == 0 {
 		return revisions, nil
 	}
-	if err := c.publishDocuments(batch, revisions, nil); err != nil {
+	if err := c.publishDocuments(batch); err != nil {
 		return nil, err
 	}
 	return revisions, nil
@@ -309,39 +314,14 @@ func (c *Collection) DeleteDocuments(ids ...Identifier) error {
 		}
 		batch.Delete(id)
 	}
-	return c.publishDocuments(batch, nil, ids)
+	return c.publishDocuments(batch)
 }
 
-func (c *Collection) publishDocuments(batch *index.Batch, updates []DocumentRevision, deletes []Identifier) error {
+func (c *Collection) publishDocuments(batch *index.Batch) error {
 	if err := c.writer.Batch(batch); err != nil {
 		c.writeErr = err
 		return err
 	}
-	if c.revisions == nil {
-		return nil
-	}
-	for _, revision := range updates {
-		c.revisions[revision.ID] = revision.Revision
-	}
-	for _, id := range deletes {
-		delete(c.revisions, id)
-	}
-	return nil
-}
-
-func (c *Collection) loadRevisions() error {
-	if c.revisions != nil {
-		return nil
-	}
-	r, err := c.writer.Reader()
-	if err != nil {
-		return err
-	}
-	revisions, err := collectionRevisions(context.Background(), r)
-	if err = errors.Join(err, r.Close()); err != nil {
-		return err
-	}
-	c.revisions = revisions
 	return nil
 }
 

@@ -12,11 +12,16 @@ import (
 func TestCollectionPendingPaginationAfterSearch(t *testing.T) {
 	c, specs, _ := gcCollection(t, "flat")
 	spec := specs[0]
-	if _, err := c.UpsertDocuments([]*Document{
+	revisions, err := c.UpsertDocuments([]*Document{
 		collectionTestDoc("z", "last"), collectionTestDoc("d", "middle"),
 		collectionTestDoc("a", "changed"), collectionTestDoc("c", "first"),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	wantRevisions := make(map[Identifier]string, len(revisions))
+	for _, revision := range revisions {
+		wantRevisions[revision.ID] = revision.Revision
 	}
 	r, err := c.Reader(spec.ID)
 	if err != nil {
@@ -46,7 +51,7 @@ func TestCollectionPendingPaginationAfterSearch(t *testing.T) {
 		got := make([]Identifier, len(page))
 		for i, revision := range page {
 			got[i] = revision.ID
-			if revision.Revision != c.revisions[revision.ID] {
+			if revision.Revision != wantRevisions[revision.ID] {
 				t.Fatalf("wrong revision for %s", revision.ID)
 			}
 			after = revision.ID
@@ -178,11 +183,11 @@ func TestCollectionExplicitInputRevisions(t *testing.T) {
 			t.Fatal("accepted invalid input revisions", revisions)
 		}
 	}
-	if err := c.loadRevisions(); err != nil {
-		t.Fatal(err)
-	}
-	if c.revisions["a"] != revs[0].Revision || c.revisions["b"] != revs[1].Revision {
-		t.Fatal("invalid batch changed revisions")
+	if err := c.UpsertVectors(specs[0].ID, []VectorRecord{
+		{ID: "a", Revision: revs[0].Revision, Vector: []float32{1, 0}},
+		{ID: "b", Revision: revs[1].Revision, Vector: []float32{0, 1}},
+	}); err != nil {
+		t.Fatalf("invalid batch changed revisions: %v", err)
 	}
 	if _, err := c.UpsertDocuments(docs[:1], "embedding-input-v2"); err != nil {
 		t.Fatal(err)
@@ -285,7 +290,7 @@ func TestCollectionFiltersAndViewOwnership(t *testing.T) {
 					_ = prepared.Close()
 				}
 				view := r.views[specs[0].ID]
-				if (view.vector.(*collectionVectorView).allowed != nil) != stale {
+				if (view.vector.(*collectionVectorView).stale[0] != nil) != stale {
 					t.Fatal("revision filter should only exist for stale vectors")
 				}
 				prepared, err := r.PrepareVectorFilter(ctx, specs[0].ID, nil)

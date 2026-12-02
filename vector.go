@@ -10,7 +10,9 @@ package bluge
 
 import (
 	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -70,8 +72,51 @@ type VectorChange struct {
 	Delete     bool
 }
 
-type vectorBatchTransaction interface {
-	applyVectorBatch(changes []VectorChange, commit func() error) error
+func validatePublicVectorChanges(changes []VectorChange) error {
+	for _, change := range changes {
+		if change.ID == "" {
+			return errors.New("empty vector ID")
+		}
+		if !change.Delete {
+			if err := validateVectorChange(change); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateVectorChange(change VectorChange) error {
+	if change.Field == "" {
+		return ErrVectorInvalidField
+	}
+	if len(change.Vector) == 0 || uint64(len(change.Vector)) > math.MaxUint32 {
+		return ErrVectorInvalidDimension
+	}
+	if !validVectorSimilarity(change.Similarity) {
+		return fmt.Errorf("%w: unsupported similarity %q", ErrVectorInvalidField, change.Similarity)
+	}
+	return validateVectorValues(change.Vector)
+}
+
+func validVectorSimilarity(similarity VectorSimilarity) bool {
+	return similarity == VectorL2 || similarity == VectorDot || similarity == VectorCosine
+}
+
+func validateVectorQuery(query []float32, k int) error {
+	if k <= 0 {
+		return ErrVectorInvalidK
+	}
+	return validateVectorValues(query)
+}
+
+func validateVectorValues(vector []float32) error {
+	for _, value := range vector {
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+			return ErrVectorInvalidValue
+		}
+	}
+	return nil
 }
 
 type VectorCandidateSearcher interface {

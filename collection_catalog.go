@@ -5,7 +5,6 @@ package bluge
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 )
 
@@ -15,7 +14,7 @@ func writeCollectionSpace(dir string, space *collectionSpace) error {
 
 func newCollectionSpace(config CollectionConfig, corpus string, spec VectorSpaceSpec) collectionSpace {
 	space := collectionSpace{Version: collectionFormatVersion, CorpusID: corpus, Spec: spec,
-		Storage: spec.Storage, Quantization: spec.Quantization, Generations: []uint64{}}
+		Storage: spec.Storage, Quantization: spec.Quantization, NextPartID: 1, Generations: []collectionGenerationState{}}
 	if space.Storage == "" {
 		space.Storage = config.VectorStorage
 	}
@@ -31,6 +30,9 @@ func (space collectionSpace) validateStorage() error {
 		if space.Quantization != "" {
 			return fmt.Errorf("flat vector storage does not support quantization %q", space.Quantization)
 		}
+		if space.Spec.FlatThreshold != 0 {
+			return fmt.Errorf("flat vector storage does not support a flat threshold")
+		}
 	case vectorBackendUSearchName:
 		if usearchQuantization(space.Quantization) == 0 {
 			return fmt.Errorf("unsupported usearch quantization %q", space.Quantization)
@@ -45,47 +47,49 @@ func (space collectionSpace) validateStorage() error {
 	return nil
 }
 
-func validateCollectionCatalog(dir string, space collectionSpace) error {
+func validateCollectionCatalog(space collectionSpace) error {
 	if err := space.Spec.validate(); err != nil {
 		return fmt.Errorf("%w: vector space specification: %w", ErrCollectionCorrupt, err)
 	}
 	if err := space.validateStorage(); err != nil {
 		return fmt.Errorf("%w: %w", ErrCollectionCorrupt, err)
 	}
-	if space.DeltaLength < 0 || space.DeltaRecords < 0 || (space.DeltaLength == 0) != (space.DeltaRecords == 0) ||
-		(space.Generation == 0 && space.DeltaLength != 0) {
-		return fmt.Errorf("%w: invalid vector delta state", ErrCollectionCorrupt)
-	}
-	return collectionCatalogGenerations(dir, space)
-}
-
-func collectionCatalogGenerations(dir string, space collectionSpace) error {
-	if space.Generations == nil {
-		return fmt.Errorf("%w: missing generations", ErrCollectionCorrupt)
+	if space.Generations == nil || space.NextPartID == 0 {
+		return fmt.Errorf("%w: missing generations or next part ID", ErrCollectionCorrupt)
 	}
 	var previous uint64
+	refs := make(map[uint64]collectionPartRef)
 	for _, generation := range space.Generations {
-		if generation <= previous {
+		if generation.ID <= previous {
 			return fmt.Errorf("%w: unordered generations", ErrCollectionCorrupt)
 		}
-		previous = generation
-		indexPath, metadataPath := collectionGenerationFiles(dir, generation)
-		for _, path := range []string{indexPath, metadataPath} {
-			info, err := os.Stat(path)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrCollectionCorrupt, err)
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: non-file payload", ErrCollectionCorrupt)
-			}
+		previous = generation.ID
+		if err := validateCollectionGeneration(space, generation, refs); err != nil {
+			return err
 		}
 	}
-	if space.DeltaLength == 0 {
-		return nil
+	return nil
+}
+
+func validateCollectionGeneration(space collectionSpace, g collectionGenerationState, refs map[uint64]collectionPartRef) error {
+	if g.DeltaLength < 0 || g.DeltaRecords < 0 || (g.DeltaLength == 0) != (g.DeltaRecords == 0) ||
+		(g.DeltaLength > 0 && g.DeltaLength < int64(len(collectionDeltaHeader)+collectionDeltaFrameHead+4)) {
+		return fmt.Errorf("%w: invalid vector delta state", ErrCollectionCorrupt)
 	}
-	info, err := os.Stat(collectionDeltaPath(dir, space.Generation)) // #nosec G703
-	if err != nil {
-		return fmt.Errorf("%w: stat vector delta: %w", ErrCollectionCorrupt, err)
+	if g.Parts == nil {
+		return fmt.Errorf("%w: missing generation parts", ErrCollectionCorrupt)
 	}
-	return validateCollectionDeltaFile(info, space.DeltaLength)
+	var previous uint64
+	for _, ref := range g.Parts {
+		if ref.ID <= previous || ref.ID >= space.NextPartID || ref.Count == 0 || ref.VecSize <= 0 || ref.MetaSize < collectionMetaHeader ||
+			(ref.Format != vectorBackendFlatName && (ref.Format != vectorBackendUSearchName || space.Storage == vectorBackendFlatName)) {
+			return fmt.Errorf("%w: invalid collection part reference %d", ErrCollectionCorrupt, ref.ID)
+		}
+		previous = ref.ID
+		if old, ok := refs[ref.ID]; ok && old != ref {
+			return fmt.Errorf("%w: inconsistent shared part reference %d", ErrCollectionCorrupt, ref.ID)
+		}
+		refs[ref.ID] = ref
+	}
+	return nil
 }

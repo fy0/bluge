@@ -33,25 +33,37 @@ func (plan embeddedMergePlan) incrementalBase(options USearchVectorOptions) int 
 
 // usearchPayloadMatchesOptions checks the USearch 2.26 dense matrix and graph headers.
 func usearchPayloadMatchesOptions(data []byte, dimensions int, similarity VectorSimilarity, options USearchVectorOptions) bool {
+	head := usearchPayloadHeader(data)
+	return usearchDenseHeaderMatches(head, dimensions, similarity, options.Quantization) &&
+		binary.LittleEndian.Uint64(head[72:80]) == uint64(options.Connectivity)
+}
+
+func usearchPayloadHeaderMatches(data []byte, dimensions int, similarity VectorSimilarity, quantization VectorQuantization) bool {
+	return usearchDenseHeaderMatches(usearchPayloadHeader(data), dimensions, similarity, quantization)
+}
+
+func usearchPayloadHeader(data []byte) []byte {
 	const matrixHeader, denseHeader, graphHeader = 8, 64, 40
 	const headers = matrixHeader + denseHeader + graphHeader
 	if len(data) < headers {
-		return false
+		return nil
 	}
 	rows := binary.LittleEndian.Uint32(data[:4])
 	cols := binary.LittleEndian.Uint32(data[4:8])
 	matrix := uint64(rows) * uint64(cols)
 	if matrix > uint64(len(data)-headers) {
-		return false
+		return nil
 	}
-	head := data[matrixHeader+int(matrix):]
+	return data[matrixHeader+int(matrix):]
+}
+
+func usearchDenseHeaderMatches(head []byte, dimensions int, similarity VectorSimilarity, quantization VectorQuantization) bool {
 	metric := serializedUSearchMetric(similarity)
-	scalar := serializedUSearchScalar(options.Quantization)
-	return string(head[:7]) == vectorBackendUSearchName && metric != 0 && head[13] == metric &&
+	scalar := serializedUSearchScalar(quantization)
+	return head != nil && string(head[:7]) == vectorBackendUSearchName && metric != 0 && head[13] == metric &&
 		scalar != 0 && head[14] == scalar &&
 		binary.LittleEndian.Uint64(head[25:33]) == 0 &&
-		binary.LittleEndian.Uint64(head[33:41]) == uint64(dimensions) &&
-		binary.LittleEndian.Uint64(head[denseHeader+8:denseHeader+16]) == uint64(options.Connectivity)
+		binary.LittleEndian.Uint64(head[33:41]) == uint64(dimensions)
 }
 
 func serializedUSearchMetric(similarity VectorSimilarity) byte {

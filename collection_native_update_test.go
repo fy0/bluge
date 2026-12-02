@@ -36,16 +36,11 @@ func TestCollectionNativeMetadataTracksLiveVectors(t *testing.T) {
 		if err := c.CompactVectors(spec.ID); err != nil {
 			t.Fatal(err)
 		}
-		metadata, err := loadCollectionVectorMetadata(c.config, c.spaces[spec.ID])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(metadata.Native.IDs) != len(metadata.Revisions) {
-			t.Fatalf("native mapping retains deleted IDs: %d keys for %d vectors", len(metadata.Native.IDs), len(metadata.Revisions))
-		}
-		if metadata.Native.IDs[string(previous)] != 0 {
+		part := collectionTestNativePart(t, c, spec.ID, 2)
+		if _, _, ok := part.meta.Lookup([]byte(previous)); ok {
 			t.Fatalf("deleted ID %s still has a native key", previous)
 		}
+		deltaCheck(t, part.Close())
 		reader, err := OpenCollectionReader(c.config, spec.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -117,8 +112,7 @@ func TestCollectionNativeUpdateKeyIdentity(t *testing.T) {
 			expected[revision.ID] = vector
 			records[i] = VectorRecord{ID: revision.ID, Revision: revision.Revision, Vector: vector}
 		}
-		// Exercise both replacement-only batches and real removals that compact
-		// the graph before replacing other keys in the same batch.
+		// Exercise both replacement-only batches and physical removals on rebuild.
 		if round > 0 && round%2 == 0 {
 			deleted := Identifier(fmt.Sprintf("doc-%04d", 999-round))
 			if err := c.DeleteDocuments(deleted); err != nil {
@@ -132,26 +126,30 @@ func TestCollectionNativeUpdateKeyIdentity(t *testing.T) {
 		if err := c.CompactVectors(spec.ID); err != nil {
 			t.Fatal(err)
 		}
-		space := c.spaces[spec.ID]
-		metadata, err := loadCollectionVectorMetadata(c.config, space)
-		if err != nil {
-			t.Fatal(err)
-		}
-		vectors, err := openCollectionVectors(c.config, space, metadata, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		u := vectors.(*usearchVectorIndex)
+		part := collectionTestNativePart(t, c, spec.ID, len(expected))
 		actual := make([]float32, spec.Dims)
 		for id, want := range expected {
-			key := u.manifest.IDs[string(id)]
-			if u.api.get(u.indices[spec.Field], key, actual) != 0 || !reflect.DeepEqual(actual, want) {
-				_ = vectors.Close()
+			key, _, ok := part.meta.Lookup([]byte(id))
+			if !ok || part.readVector(key, actual) != nil || !reflect.DeepEqual(actual, want) {
 				t.Fatalf("round %d: vector key identity mismatch for %s", round, id)
 			}
 		}
-		if err := vectors.Close(); err != nil {
-			t.Fatal(err)
-		}
+		deltaCheck(t, part.Close())
 	}
+}
+
+func collectionTestNativePart(t *testing.T, c *Collection, id string, count int) *collectionPart {
+	t.Helper()
+	space := c.spaces[id]
+	parts := space.active().Parts
+	if len(parts) != 1 || parts[0].Format != vectorBackendUSearchName {
+		t.Fatalf("want one native part, got %v", parts)
+	}
+	part, err := openCollectionPart(c.config, space, parts[0], nil)
+	deltaCheck(t, err)
+	t.Cleanup(func() { deltaCheck(t, part.Close()) })
+	if part.meta.Count() != count || part.api.size(part.handle) != count {
+		t.Fatalf("native part count: metadata=%d native=%d want=%d", part.meta.Count(), part.api.size(part.handle), count)
+	}
+	return part
 }

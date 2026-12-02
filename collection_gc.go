@@ -25,6 +25,11 @@ type CollectionMaintenance struct {
 	RemovedBytes       int64
 }
 
+const (
+	collectionLeasePrefix = "lease-"
+	collectionLeaseSuffix = ".lock"
+)
+
 func (c *Collection) Maintain(ctx context.Context, spaceIDs ...string) (CollectionMaintenance, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -79,21 +84,35 @@ func VerifyCollection(ctx context.Context, config CollectionConfig, spaceIDs ...
 		return err
 	}
 	for _, space := range spaces {
+		dir := collectionSpacePath(config.Path, space.Spec.ID)
+		verified := make(map[uint64]bool)
 		for _, generation := range space.Generations {
-			if err := collectionContextError(ctx); err != nil {
-				return err
+			if err := verifyCollectionGeneration(ctx, dir, space, generation, verified); err != nil {
+				return fmt.Errorf("verify %s generation %d: %w", space.Spec.ID, generation.ID, err)
 			}
-			base := space
-			base.Generation = generation
-			if _, err := loadCollectionVectorMetadata(config, base); err != nil {
-				return fmt.Errorf("%w: verify %s generation %d: %w", ErrCollectionCorrupt, space.Spec.ID, generation, err)
-			}
-		}
-		if _, err := readCollectionDelta(collectionSpacePath(config.Path, space.Spec.ID), space); err != nil {
-			return fmt.Errorf("verify %s generation %d: %w", space.Spec.ID, space.Generation, err)
 		}
 	}
 	return nil
+}
+
+func verifyCollectionGeneration(ctx context.Context, dir string, space collectionSpace,
+	generation collectionGenerationState, verified map[uint64]bool) error {
+	for _, part := range generation.Parts {
+		if err := collectionContextError(ctx); err != nil {
+			return err
+		}
+		if !verified[part.ID] {
+			if err := verifyCollectionPart(dir, space, part); err != nil {
+				return err
+			}
+			verified[part.ID] = true
+		}
+	}
+	if err := collectionContextError(ctx); err != nil {
+		return err
+	}
+	_, err := readCollectionDelta(ctx, dir, space.Spec.Dims, generation)
+	return err
 }
 
 // The coordinator inode is permanent and covers discovery, pinning and retirement.
@@ -112,19 +131,20 @@ func lockCollectionCoordinator(ctx context.Context, root string) (lock.LockedFil
 }
 
 func collectionLeasePath(dir string, generation uint64) string {
-	return filepath.Join(dir, fmt.Sprintf("lease-%020d.lock", generation))
+	return filepath.Join(dir, fmt.Sprintf(collectionLeasePrefix+"%020d"+collectionLeaseSuffix, generation))
 }
 
 func pinCollectionSpaces(config CollectionConfig, spaces map[string]collectionSpace) ([]lock.LockedFile, error) {
 	var leases []lock.LockedFile
 	for _, space := range spaces {
-		if space.Generation == 0 {
+		generation := space.active().ID
+		if generation == 0 {
 			continue
 		}
-		path := collectionLeasePath(collectionSpacePath(config.Path, space.Spec.ID), space.Generation)
+		path := collectionLeasePath(collectionSpacePath(config.Path, space.Spec.ID), generation)
 		l, err := lock.OpenShared(path, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
-			return nil, errors.Join(err, closeCollectionLeases(leases))
+			return leases, err
 		}
 		leases = append(leases, l)
 	}
@@ -139,25 +159,27 @@ func closeCollectionLeases(leases []lock.LockedFile) error {
 	return err
 }
 
-func collectionFileGeneration(name string) (uint64, bool, error) {
-	var raw string
+func collectionFileID(name string) (string, uint64, error) {
+	var kind, suffix string
 	switch {
-	case strings.HasPrefix(name, "metadata-") && strings.HasSuffix(name, ".json"):
-		raw = strings.TrimSuffix(strings.TrimPrefix(name, "metadata-"), ".json")
-	case strings.HasPrefix(name, "index-"):
-		raw = strings.TrimPrefix(name, "index-")
-	case strings.HasPrefix(name, "lease-") && strings.HasSuffix(name, ".lock"):
-		raw = strings.TrimSuffix(strings.TrimPrefix(name, "lease-"), ".lock")
-	case strings.HasPrefix(name, collectionDeltaPrefix) && strings.HasSuffix(name, collectionDeltaSuffix):
-		raw = strings.TrimSuffix(strings.TrimPrefix(name, collectionDeltaPrefix), collectionDeltaSuffix)
+	case strings.HasPrefix(name, collectionPartPrefix):
+		kind, suffix = collectionPartPrefix, collectionVecSuffix
+		if strings.HasSuffix(name, collectionMetaSuffix) {
+			suffix = collectionMetaSuffix
+		}
+	case strings.HasPrefix(name, collectionLeasePrefix):
+		kind, suffix = collectionLeasePrefix, collectionLeaseSuffix
+	case strings.HasPrefix(name, collectionDeltaPrefix):
+		kind, suffix = collectionDeltaPrefix, collectionDeltaSuffix
 	default:
-		return 0, false, nil
+		return "", 0, nil
 	}
+	raw, hasSuffix := strings.CutSuffix(name[len(kind):], suffix)
 	n, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil || len(raw) != 20 || n == 0 {
-		return 0, true, fmt.Errorf("%w: invalid generation filename %q", ErrCollectionCorrupt, name)
+	if !hasSuffix || err != nil || len(raw) != 20 || n == 0 {
+		return kind, 0, fmt.Errorf("%w: invalid collection filename %q", ErrCollectionCorrupt, name)
 	}
-	return n, true, nil
+	return kind, n, nil
 }
 
 func maintainCollection(ctx context.Context, config CollectionConfig, corpus string,
@@ -178,6 +200,9 @@ func maintainCollection(ctx context.Context, config CollectionConfig, corpus str
 	if err != nil {
 		return result, err
 	}
+	if err := checkCollectionPayloads(ctx, config.Path, spaces); err != nil {
+		return result, err
+	}
 	for _, spec := range sortedCollectionSpecs(spaces) {
 		space := spaces[spec.ID]
 		if err := retireCollectionGenerations(ctx, config, &space, &result); err != nil {
@@ -187,6 +212,55 @@ func maintainCollection(ctx context.Context, config CollectionConfig, corpus str
 	}
 	err = sweepCollectionFiles(ctx, config.Path, spaces, len(spaceIDs) != 0, &result)
 	return result, err
+}
+
+func checkCollectionPayloads(ctx context.Context, root string, spaces map[string]collectionSpace) error {
+	for id, space := range spaces {
+		dir := collectionSpacePath(root, id)
+		checked := make(map[uint64]bool)
+		for _, g := range space.Generations {
+			if err := collectionContextError(ctx); err != nil {
+				return err
+			}
+			if err := checkCollectionGenerationFiles(ctx, dir, g, checked); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkCollectionGenerationFiles(ctx context.Context, dir string, g collectionGenerationState, checked map[uint64]bool) error {
+	for _, ref := range g.Parts {
+		if err := collectionContextError(ctx); err != nil {
+			return err
+		}
+		if checked[ref.ID] {
+			continue
+		}
+		if err := checkCollectionPayload(collectionPartVecPath(dir, ref.ID), ref.VecSize, false); err != nil {
+			return err
+		}
+		if err := checkCollectionPayload(collectionPartMetaPath(dir, ref.ID), ref.MetaSize, false); err != nil {
+			return err
+		}
+		checked[ref.ID] = true
+	}
+	if g.DeltaLength > 0 {
+		return checkCollectionPayload(collectionDeltaPath(dir, g.ID), g.DeltaLength, true)
+	}
+	return nil
+}
+
+func checkCollectionPayload(path string, size int64, allowTail bool) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCollectionCorrupt, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() < size || (!allowTail && info.Size() != size) {
+		return fmt.Errorf("%w: invalid payload size or mode: %s", ErrCollectionCorrupt, path)
+	}
+	return nil
 }
 
 func sweepCollectionFiles(ctx context.Context, root string, spaces map[string]collectionSpace,
@@ -210,13 +284,11 @@ func sweepCollectionFiles(ctx context.Context, root string, spaces map[string]co
 		}
 	}
 	for _, dir := range dirs {
-		committed := make(map[uint64]bool)
+		var generations []collectionGenerationState
 		if dir != root {
-			for _, n := range spaces[strings.TrimPrefix(filepath.Base(dir), "space-")].Generations {
-				committed[n] = true
-			}
+			generations = spaces[strings.TrimPrefix(filepath.Base(dir), "space-")].Generations
 		}
-		if err := sweepCollectionDirectory(ctx, dir, committed, result); err != nil {
+		if err := sweepCollectionDirectory(ctx, dir, generations, result); err != nil {
 			return err
 		}
 	}
@@ -230,14 +302,11 @@ func retireCollectionGenerations(ctx context.Context, config CollectionConfig,
 	retire := make(map[uint64]bool)
 	var leases []lock.LockedFile
 	defer func() { retErr = errors.Join(retErr, closeCollectionLeases(leases)) }()
-	for _, n := range space.Generations {
-		if n == space.Generation {
-			continue
-		}
+	for _, g := range space.Generations[:max(0, len(space.Generations)-1)] {
 		if err := collectionContextError(ctx); err != nil {
 			return err
 		}
-		lease, err := lock.OpenExclusive(collectionLeasePath(dir, n), os.O_CREATE|os.O_RDWR, 0o600)
+		lease, err := lock.OpenExclusive(collectionLeasePath(dir, g.ID), os.O_CREATE|os.O_RDWR, 0o600)
 		if fsatomic.LockBusy(err) {
 			result.PinnedGenerations++
 			continue
@@ -246,16 +315,16 @@ func retireCollectionGenerations(ctx context.Context, config CollectionConfig,
 			return err
 		}
 		leases = append(leases, lease)
-		retire[n] = true
+		retire[g.ID] = true
 	}
 	if len(retire) == 0 {
 		return nil
 	}
 	generations := space.Generations
-	space.Generations = make([]uint64, 0, len(generations)-len(retire))
-	for _, n := range generations {
-		if !retire[n] {
-			space.Generations = append(space.Generations, n)
+	space.Generations = make([]collectionGenerationState, 0, len(generations)-len(retire))
+	for _, g := range generations {
+		if !retire[g.ID] {
+			space.Generations = append(space.Generations, g)
 		}
 	}
 	if err := writeCollectionSpace(dir, space); err != nil {
@@ -268,14 +337,12 @@ func retireCollectionGenerations(ctx context.Context, config CollectionConfig,
 // Check every orphan lease before deleting any files in this directory. The
 // coordinator prevents new readers from acquiring leases during the sweep.
 func checkCollectionOrphanLeases(dir string, entries []os.DirEntry, committed map[uint64]bool) error {
-	checked := make(map[uint64]bool)
 	for _, e := range entries {
-		n, recognized, err := collectionFileGeneration(e.Name())
+		kind, n, err := collectionFileID(e.Name())
 		if err != nil {
 			return err
 		}
-		if recognized && !committed[n] && !checked[n] {
-			checked[n] = true
+		if kind == collectionLeasePrefix && !committed[n] {
 			lease, err := lock.OpenExclusive(collectionLeasePath(dir, n), os.O_RDWR, 0)
 			if fsatomic.LockBusy(err) {
 				return fmt.Errorf("%w: reader holds unreferenced generation %d", ErrCollectionCorrupt, n)
@@ -293,7 +360,8 @@ func checkCollectionOrphanLeases(dir string, entries []os.DirEntry, committed ma
 	return nil
 }
 
-func sweepCollectionDirectory(ctx context.Context, dir string, committed map[uint64]bool, result *CollectionMaintenance) error {
+func sweepCollectionDirectory(ctx context.Context, dir string, generations []collectionGenerationState,
+	result *CollectionMaintenance) error {
 	if err := fsatomic.SyncDir(dir); err != nil {
 		return err
 	}
@@ -301,42 +369,60 @@ func sweepCollectionDirectory(ctx context.Context, dir string, committed map[uin
 	if err != nil {
 		return err
 	}
-	if err := checkCollectionOrphanLeases(dir, entries, committed); err != nil {
+	committed := collectionFileReferences(generations)
+	if err := checkCollectionOrphanLeases(dir, entries, committed[collectionLeasePrefix]); err != nil {
 		return err
 	}
 	for _, e := range entries {
 		if err := collectionContextError(ctx); err != nil {
 			return err
 		}
-		n, recognized, _ := collectionFileGeneration(e.Name())
-		if (!recognized || committed[n]) && !strings.HasPrefix(e.Name(), ".pending-") {
+		kind, id, _ := collectionFileID(e.Name())
+		if (kind == "" || committed[kind][id]) && !strings.HasPrefix(e.Name(), collectionPendingPrefix) {
 			continue
 		}
-		path := filepath.Join(dir, e.Name())
-		var count int
-		var size int64
-		err := filepath.WalkDir(path, func(_ string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !entry.IsDir() {
-				info, err := entry.Info()
-				if err != nil {
-					return err
-				}
-				count++
-				size += info.Size()
-			}
-			return nil
-		})
-		if err != nil {
+		if err := removeCollectionOrphan(filepath.Join(dir, e.Name()), result); err != nil {
 			return err
 		}
-		if err := os.RemoveAll(path); err != nil {
-			return err
-		}
-		result.RemovedFiles += count
-		result.RemovedBytes += size
 	}
 	return fsatomic.SyncDir(dir)
+}
+
+func collectionFileReferences(generations []collectionGenerationState) map[string]map[uint64]bool {
+	gens, deltas, parts := make(map[uint64]bool), make(map[uint64]bool), make(map[uint64]bool)
+	for _, g := range generations {
+		gens[g.ID] = true
+		if g.DeltaLength > 0 {
+			deltas[g.ID] = true
+		}
+		for _, p := range g.Parts {
+			parts[p.ID] = true
+		}
+	}
+	return map[string]map[uint64]bool{collectionLeasePrefix: gens, collectionDeltaPrefix: deltas, collectionPartPrefix: parts}
+}
+
+func removeCollectionOrphan(path string, result *CollectionMaintenance) error {
+	var count int
+	var size int64
+	err := filepath.WalkDir(path, func(_ string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		info, err := entry.Info()
+		if err == nil {
+			count++
+			size += info.Size()
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(path); err != nil { // #nosec G703
+		return err
+	}
+	result.RemovedFiles += count
+	result.RemovedBytes += size
+	return nil
 }

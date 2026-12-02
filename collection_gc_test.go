@@ -23,6 +23,7 @@ func gcCollection(t *testing.T, storage string) (*Collection, []VectorSpaceSpec,
 	cfg := DefaultCollectionConfig(filepath.Join(t.TempDir(), "collection with spaces"))
 	cfg.VectorStorage = storage
 	cfg.LibraryPath = os.Getenv("BLUGE_USEARCH_LIBRARY_PATH")
+	cfg.DeltaMaxRecords = 1
 	c, err := OpenCollection(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -65,27 +66,27 @@ func gcGenerations(t *testing.T, c *Collection, specs []VectorSpaceSpec, want ..
 	t.Helper()
 	for _, s := range specs {
 		dir := collectionSpacePath(c.config.Path, s.ID)
+		var space collectionSpace
+		deltaCheck(t, readCollectionJSON(filepath.Join(dir, "spec.json"), &space))
+		var got []uint64
+		for _, g := range space.Generations {
+			got = append(got, g.ID)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s generations = %v, want %v", s.ID, got, want)
+		}
+		deltaCheck(t, VerifyCollection(context.Background(), c.config, s.ID))
+		refs := collectionFileReferences(space.Generations)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got []uint64
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "metadata-") {
-				n, _, err := collectionFileGeneration(e.Name())
-				if err != nil {
-					t.Fatal(err)
-				}
-				got = append(got, n)
-				space := c.spaces[s.ID]
-				space.Generation = n
-				if _, err := loadCollectionVectorMetadata(c.config, space); err != nil {
-					t.Fatal(err)
-				}
+			kind, id, err := collectionFileID(e.Name())
+			deltaCheck(t, err)
+			if (kind != "" && !refs[kind][id]) || strings.HasPrefix(e.Name(), ".pending-") {
+				t.Fatalf("unreferenced file %s", e.Name())
 			}
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("%s generations = %v, want %v", s.ID, got, want)
 		}
 	}
 }
@@ -158,6 +159,61 @@ func TestCollectionGenerationPins(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestCollectionSharedPartGC(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultCollectionConfig(t.TempDir())
+	cfg.VectorStorage = vectorBackendFlatName
+	c := deltaOpenWriter(t, cfg)
+	spec := VectorSpaceSpec{ID: deltaTestSpace, Dims: 2, SegmentMaxVectors: 2}
+	deltaCheck(t, c.CreateVectorSpace(spec))
+	_, err := c.UpsertDocuments([]*Document{
+		collectionTestDoc("a", "a"), collectionTestDoc("b", "b"), collectionTestDoc("c", "c"), collectionTestDoc("d", "d"),
+	}, "1", "1", "1", "1")
+	deltaCheck(t, err)
+	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("a", 1, 0), deltaVector("b", 1, 0), deltaVector("c", 1, 0)}))
+	deltaCheck(t, c.CompactVectors())
+	base := deltaCheckState(t, c, 2, 0)
+	old := deltaRead(t, c)
+	deltaSearch(t, old, spec.ID, "a", "b", "c")
+	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("d", 0, 1)}))
+	deltaCheck(t, c.CompactVectors())
+	shared := deltaCheckState(t, c, 3, 0)
+	if len(base.Parts) != 2 || len(shared.Parts) != 2 || shared.Parts[0] != base.Parts[0] || shared.Parts[1] == base.Parts[1] {
+		t.Fatalf("expected one shared part: base=%+v active=%+v", base.Parts, shared.Parts)
+	}
+	gcGenerations(t, c, []VectorSpaceSpec{spec}, 2, 3)
+	dir := collectionSpacePath(cfg.Path, spec.ID)
+	if _, err := os.Stat(collectionDeltaPath(dir, base.ID)); err != nil {
+		t.Fatal("retained generation lost its delta", err)
+	}
+	deltaCheck(t, old.Close())
+	result, err := c.Maintain(ctx)
+	deltaCheck(t, err)
+	if result.RemovedGenerations != 1 || result.RemovedFiles != 4 {
+		t.Fatalf("want only the retired part pair, delta and lease removed: %+v", result)
+	}
+	gcGenerations(t, c, []VectorSpaceSpec{spec}, 3)
+	latest := deltaRead(t, c)
+	deltaSearch(t, latest, spec.ID, "a", "b", "c")
+	status, err := latest.VectorStatus(ctx, spec.ID)
+	deltaCheck(t, err)
+	if status.ValidVectors != 4 || status.StaleVectors != 0 {
+		t.Fatalf("invalid active generation: %+v", status)
+	}
+	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("a", -1, 0)}))
+	deltaCheck(t, c.CompactVectors())
+	gcGenerations(t, c, []VectorSpaceSpec{spec}, 3, 4)
+	deltaCheck(t, latest.Close())
+	_, err = c.Maintain(ctx)
+	deltaCheck(t, err)
+	gcGenerations(t, c, []VectorSpaceSpec{spec}, 4)
+	for _, path := range []string{collectionPartVecPath(dir, base.Parts[0].ID), collectionPartMetaPath(dir, base.Parts[0].ID)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("last reference removed but shared file remains: %s: %v", path, err)
+		}
 	}
 }
 
@@ -272,7 +328,7 @@ func TestCollectionMaintenanceRecovery(t *testing.T) {
 	if err := os.Mkdir(pending, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	indexPath, metadataPath := collectionGenerationFiles(dir, 3)
+	indexPath, metadataPath := collectionPartVecPath(dir, 3), collectionPartMetaPath(dir, 3)
 	deltaPath := collectionDeltaPath(dir, 3)
 	for _, path := range []string{indexPath, metadataPath, deltaPath, filepath.Join(pending, "payload")} {
 		if err := os.WriteFile(path, []byte("unpublished"), 0o600); err != nil {
@@ -309,7 +365,7 @@ func TestCollectionMissingSpecPreservesGenerationFiles(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "spec.json")); err != nil {
 		t.Fatal(err)
 	}
-	indexPath, metadataPath := collectionGenerationFiles(dir, 1)
+	indexPath, metadataPath := collectionPartVecPath(dir, 1), collectionPartMetaPath(dir, 1)
 	paths := []string{indexPath, metadataPath, filepath.Join(dir, ".pending-preserve")}
 	if err := os.WriteFile(paths[2], []byte("pending"), 0o600); err != nil {
 		t.Fatal(err)
@@ -381,22 +437,22 @@ func TestCollectionMaintenanceFailureDoesNotFailCommit(t *testing.T) {
 }
 
 func TestCollectionVerificationAndStructuralCorruption(t *testing.T) {
-	for _, target := range []string{"index", "metadata", "missing-index", "unordered-generations"} {
+	for _, target := range []string{"vec", "meta", "missing-vec", "unordered-generations"} {
 		t.Run(target, func(t *testing.T) {
 			c, specs, _ := gcCollection(t, "flat")
 			dir := collectionSpacePath(c.config.Path, specs[0].ID)
-			indexPath, metadataPath := collectionGenerationFiles(dir, 1)
+			indexPath, metadataPath := collectionPartVecPath(dir, 1), collectionPartMetaPath(dir, 1)
 			var err error
 			switch target {
-			case "index":
+			case "vec":
 				err = os.WriteFile(indexPath, []byte("truncated"), 0o600)
-			case "metadata":
-				err = os.WriteFile(metadataPath, []byte("invalid JSON"), 0o600)
-			case "missing-index":
+			case "meta":
+				err = os.WriteFile(metadataPath, []byte("invalid BCMT"), 0o600)
+			case "missing-vec":
 				err = os.Remove(indexPath)
 			case "unordered-generations":
 				space := c.spaces[specs[0].ID]
-				space.Generations = []uint64{1, 1}
+				space.Generations = append(space.Generations, space.active())
 				err = writeCollectionSpace(dir, &space)
 			}
 			if err != nil {
@@ -422,7 +478,7 @@ func TestCollectionLaterSpaceStructuralCorruptionPreventsAllRetirement(t *testin
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
-	indexPath, _ := collectionGenerationFiles(collectionSpacePath(c.config.Path, specs[1].ID), 4)
+	indexPath := collectionPartVecPath(collectionSpacePath(c.config.Path, specs[1].ID), 4)
 	if err := os.Remove(indexPath); err != nil {
 		t.Fatal(err)
 	}
@@ -599,14 +655,11 @@ func TestCollectionInterruptedProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		if err := c.loadRevisions(); err != nil {
-			t.Fatal(err)
-		}
 		fmt.Println("READY")
 		if !bufio.NewScanner(os.Stdin).Scan() {
 			t.Fatal("missing publish command")
 		}
-		if err := c.UpsertVectors("model-a", []VectorRecord{{ID: "a", Revision: c.revisions["a"], Vector: []float32{0, 1}}}); err != nil {
+		if err := c.UpsertVectors("model-a", []VectorRecord{{ID: "a", Revision: os.Getenv("BLUGE_GC_CRASH_REV"), Vector: []float32{0, 1}}}); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatal("publication should be blocked by the coordinator")
@@ -622,7 +675,7 @@ func TestCollectionInterruptedProcess(t *testing.T) {
 	}
 	defer gate.Close()
 	dir := collectionSpacePath(root, "model-a")
-	idx, _ := collectionGenerationFiles(dir, 1)
+	idx := collectionPartVecPath(dir, 1)
 	gcRetireFirstGeneration(t, cfg, "model-a")
 	if err := os.Remove(idx); err != nil {
 		t.Fatal(err)
@@ -638,10 +691,10 @@ func gcRetireFirstGeneration(t *testing.T, cfg CollectionConfig, id string) {
 	if err := readCollectionJSON(filepath.Join(dir, "spec.json"), &space); err != nil {
 		t.Fatal(err)
 	}
-	var kept []uint64
-	for _, n := range space.Generations {
-		if n != 1 {
-			kept = append(kept, n)
+	var kept []collectionGenerationState
+	for _, g := range space.Generations {
+		if g.ID != 1 {
+			kept = append(kept, g)
 		}
 	}
 	space.Generations = kept
@@ -665,23 +718,49 @@ func TestCollectionRequiresCurrentFormat(t *testing.T) {
 			if err := readCollectionJSON(path, &data); err != nil {
 				t.Fatal(err)
 			}
-			data["version"] = collectionFormatVersion + 1
-			if err := replaceCollectionJSON(path, data); err != nil {
-				t.Fatal(err)
-			}
-			if r, err := OpenCollectionReader(c.config); !errors.Is(err, ErrCollectionCorrupt) {
-				if r != nil {
-					_ = r.Close()
+			for _, version := range []int{collectionFormatVersion - 1, collectionFormatVersion + 1} {
+				data["version"] = version
+				if err := replaceCollectionJSON(path, data); err != nil {
+					t.Fatal(err)
 				}
-				t.Fatalf("reader accepted unsupported format: %v", err)
-			}
-			if w, err := OpenCollection(c.config); !errors.Is(err, ErrCollectionCorrupt) {
-				if w != nil {
-					_ = w.Close()
+				if reader, err := OpenCollectionReader(c.config); !errors.Is(err, ErrCollectionCorrupt) {
+					if reader != nil {
+						_ = reader.Close()
+					}
+					t.Fatalf("reader accepted unsupported format %d: %v", version, err)
 				}
-				t.Fatalf("writer accepted unsupported format: %v", err)
+				if writer, err := OpenCollection(c.config); !errors.Is(err, ErrCollectionCorrupt) {
+					if writer != nil {
+						_ = writer.Close()
+					}
+					t.Fatalf("writer accepted unsupported format %d: %v", version, err)
+				}
 			}
 		})
+	}
+}
+
+func TestCollectionV5Filenames(t *testing.T) {
+	for name, want := range map[string]string{
+		"part-18446744073709551615.vec":      collectionPartPrefix,
+		"part-00000000000000000001.meta":     collectionPartPrefix,
+		"delta-00000000000000000001.log":     collectionDeltaPrefix,
+		"lease-00000000000000000001.lock":    collectionLeasePrefix,
+		"index-00000000000000000001":         "",
+		"metadata-00000000000000000001.json": "",
+	} {
+		kind, id, err := collectionFileID(name)
+		if err != nil || kind != want || (id == 0) != (want == "") {
+			t.Fatalf("%s: kind=%s id=%d err=%v", name, kind, id, err)
+		}
+	}
+	for _, name := range []string{
+		"part-18446744073709551616.vec", "part-00000000000000000000.meta", "part-00000000000000000001.json",
+		"lease-+0000000000000000001.lock", "lease-00000000000000000001", "delta-1.log",
+	} {
+		if _, _, err := collectionFileID(name); !errors.Is(err, ErrCollectionCorrupt) {
+			t.Fatalf("accepted invalid filename %s: %v", name, err)
+		}
 	}
 }
 
@@ -724,6 +803,7 @@ func TestCollectionKilledPublicationAndCleanup(t *testing.T) {
 			// #nosec G204 G702 -- Relaunch this test binary with a fixed helper test.
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCollectionInterruptedProcess$")
 			cmd.Env = append(os.Environ(), "BLUGE_GC_CRASH_ROOT="+c.config.Path, "BLUGE_GC_CRASH_PHASE="+phase)
+			cmd.Env = append(cmd.Env, "BLUGE_GC_CRASH_REV="+revs[0].Revision)
 			cmd.Stderr = os.Stderr
 			out, err := cmd.StdoutPipe()
 			if err != nil {
@@ -750,7 +830,7 @@ func TestCollectionKilledPublicationAndCleanup(t *testing.T) {
 				if _, err := fmt.Fprintln(in, "publish"); err != nil {
 					t.Fatal(err)
 				}
-				_, metadata := collectionGenerationFiles(collectionSpacePath(c.config.Path, specs[0].ID), 2)
+				metadata := collectionPartMetaPath(collectionSpacePath(c.config.Path, specs[0].ID), 2)
 				for {
 					if _, err := os.Stat(metadata); err == nil {
 						break

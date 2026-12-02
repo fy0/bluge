@@ -10,14 +10,10 @@ package bluge
 
 import (
 	"cmp"
-	"encoding/json"
 	"io"
 	"math"
-	"os"
 	"reflect"
 	"slices"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -31,29 +27,12 @@ type fakeUSearchHandle struct {
 	vectors    map[uint64][]float32
 }
 
-type fakeUSearchDiskIndex struct {
-	Dimensions int
-	Metric     uint32
-	Vectors    map[uint64][]float32
-}
-
 type fakeUSearchAPI struct {
-	mu                sync.Mutex
-	calls             atomic.Int64
-	addBatchKeys      [][]uint64
-	removeBatchKeys   [][]uint64
-	reserveCapacity   []int
-	compactCalls      int
-	saveCalls         int
-	singleAddCalls    int
-	singleRemoveCalls int
-	saveErr           int
-	addErr            bool
-	compactErr        bool
+	usearchNativeAPI
+	addBatchKeys [][]uint64
 }
 
 func (f *fakeUSearchAPI) create(dimensions uintptr, metric, _ uint32, _, _, _ uintptr) unsafe.Pointer {
-	f.calls.Add(1)
 	handle := &fakeUSearchHandle{
 		dimensions: int(dimensions),
 		metric:     metric,
@@ -62,29 +41,14 @@ func (f *fakeUSearchAPI) create(dimensions uintptr, metric, _ uint32, _, _, _ ui
 	return unsafe.Pointer(handle)
 }
 
-func (f *fakeUSearchAPI) open(path string) unsafe.Pointer {
-	f.calls.Add(1)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var saved fakeUSearchDiskIndex
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return nil
-	}
-	return unsafe.Pointer(&fakeUSearchHandle{dimensions: saved.Dimensions, metric: saved.Metric, vectors: saved.Vectors})
-}
-
 func (f *fakeUSearchAPI) viewBuffer([]byte) unsafe.Pointer { return nil }
-func (f *fakeUSearchAPI) destroy(unsafe.Pointer)           { f.calls.Add(1) }
+func (f *fakeUSearchAPI) destroy(unsafe.Pointer)           {}
 
 func (f *fakeUSearchAPI) dimensions(handle unsafe.Pointer) int {
-	f.calls.Add(1)
 	return (*fakeUSearchHandle)(handle).dimensions
 }
 
 func (f *fakeUSearchAPI) size(handle unsafe.Pointer) int {
-	f.calls.Add(1)
 	return len((*fakeUSearchHandle)(handle).vectors)
 }
 
@@ -93,31 +57,9 @@ func (f *fakeUSearchAPI) saveBuffer(unsafe.Pointer, []byte) int32 {
 	return 0
 }
 
-func (f *fakeUSearchAPI) reserve(_ unsafe.Pointer, capacity int) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reserveCapacity = append(f.reserveCapacity, capacity)
-	return 0
-}
-
-func (f *fakeUSearchAPI) add(unsafe.Pointer, uint64, []float32) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.singleAddCalls++
-	return -1
-}
-
 func (f *fakeUSearchAPI) addBatch(handle unsafe.Pointer, keys []uint64,
 	vectors []float32, dimensions int) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.addBatchKeys = append(f.addBatchKeys, append([]uint64(nil), keys...))
-	if f.addErr {
-		return -1
-	}
 	native := (*fakeUSearchHandle)(handle)
 	for i, key := range keys {
 		start := i * dimensions
@@ -127,59 +69,11 @@ func (f *fakeUSearchAPI) addBatch(handle unsafe.Pointer, keys []uint64,
 }
 
 func (f *fakeUSearchAPI) get(handle unsafe.Pointer, key uint64, vector []float32) int32 {
-	f.calls.Add(1)
 	values, ok := (*fakeUSearchHandle)(handle).vectors[key]
 	if !ok || len(values) != len(vector) {
 		return -1
 	}
 	copy(vector, values)
-	return 0
-}
-
-func (f *fakeUSearchAPI) remove(unsafe.Pointer, uint64) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.singleRemoveCalls++
-	return -1
-}
-
-func (f *fakeUSearchAPI) removeBatch(handle unsafe.Pointer, keys []uint64) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.removeBatchKeys = append(f.removeBatchKeys, append([]uint64(nil), keys...))
-	native := (*fakeUSearchHandle)(handle)
-	for _, key := range keys {
-		delete(native.vectors, key)
-	}
-	return 0
-}
-
-func (f *fakeUSearchAPI) compact(unsafe.Pointer) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.compactCalls++
-	if f.compactErr {
-		return -1
-	}
-	return 0
-}
-
-func (f *fakeUSearchAPI) save(handle unsafe.Pointer, path string) int32 {
-	f.calls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.saveCalls++
-	native := (*fakeUSearchHandle)(handle)
-	data, err := json.Marshal(fakeUSearchDiskIndex{Dimensions: native.dimensions, Metric: native.metric, Vectors: native.vectors})
-	if err != nil || f.saveErr == f.saveCalls {
-		return -1
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return -1
-	}
 	return 0
 }
 
@@ -206,7 +100,6 @@ func (f *fakeUSearchAPI) searchExcluded(handle unsafe.Pointer, query []float32, 
 
 func (f *fakeUSearchAPI) searchMatching(handle unsafe.Pointer, query []float32, count int, keys []uint64,
 	distances []float32, include func(uint64) bool) (int32, int) {
-	f.calls.Add(1)
 	native := (*fakeUSearchHandle)(handle)
 	type match struct {
 		key      uint64
@@ -272,68 +165,6 @@ func TestUSearchQuantizationOptions(t *testing.T) {
 	}
 	if _, err := (USearchVectorOptions{Quantization: "int4"}).normalized(); err == nil {
 		t.Fatal("invalid quantization accepted")
-	}
-}
-
-func TestUSearchVectorIndexBatchesAndCoalescesMutations(t *testing.T) {
-	api := &fakeUSearchAPI{}
-	vectorIndex := &usearchVectorIndex{
-		api:      api,
-		root:     t.TempDir(),
-		options:  defaultUSearchVectorOptions(),
-		manifest: newUsearchManifest(),
-		reverse:  make(map[uint64]Identifier),
-		indices:  make(map[string]unsafe.Pointer),
-	}
-	defer vectorIndex.Close()
-	commit := func() error { return nil }
-
-	err := vectorIndex.applyVectorBatch([]VectorChange{
-		{ID: "one", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
-		{ID: "two", Field: "embedding", Vector: []float32{0, 1}, Similarity: VectorCosine},
-		{ID: "one", Field: "embedding", Vector: []float32{0.25, 0.75}, Similarity: VectorCosine},
-		{ID: "two", Delete: true},
-	}, commit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if api.singleAddCalls != 0 || api.singleRemoveCalls != 0 {
-		t.Fatalf("used scalar native mutations: add=%d remove=%d",
-			api.singleAddCalls, api.singleRemoveCalls)
-	}
-	if len(api.removeBatchKeys) != 0 {
-		t.Fatalf("unexpected removal batches: %v", api.removeBatchKeys)
-	}
-	if !reflect.DeepEqual(api.addBatchKeys, [][]uint64{{1}}) {
-		t.Fatalf("unexpected addition batches: %v", api.addBatchKeys)
-	}
-	if !reflect.DeepEqual(api.reserveCapacity, []int{1}) {
-		t.Fatalf("unexpected reserve calls: %v", api.reserveCapacity)
-	}
-	if api.compactCalls != 0 || api.saveCalls != 1 {
-		t.Fatalf("compact/save calls were %d/%d, expected 0/1",
-			api.compactCalls, api.saveCalls)
-	}
-	handle := (*fakeUSearchHandle)(vectorIndex.indices["embedding"])
-	if !reflect.DeepEqual(handle.vectors, map[uint64][]float32{1: {0.25, 0.75}}) {
-		t.Fatalf("unexpected final native vectors: %v", handle.vectors)
-	}
-	if err := vectorIndex.applyVectorBatch([]VectorChange{
-		{ID: "three", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
-		{ID: "three", Field: "embedding", Vector: []float32{0, 1}, Similarity: VectorCosine},
-		{ID: "four", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
-		{ID: "four", Delete: true},
-	}, commit); err != nil {
-		t.Fatal(err)
-	}
-	if len(api.removeBatchKeys) != 0 || api.compactCalls != 0 {
-		t.Fatalf("new key caused removals %v and %d compactions", api.removeBatchKeys, api.compactCalls)
-	}
-	if err := vectorIndex.applyVectorBatch([]VectorChange{{ID: "one", Delete: true}}, commit); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(api.removeBatchKeys, [][]uint64{{1}}) || api.compactCalls != 1 {
-		t.Fatalf("existing key removal batches %v, compactions %d", api.removeBatchKeys, api.compactCalls)
 	}
 }
 

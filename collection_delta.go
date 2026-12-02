@@ -2,6 +2,7 @@ package bluge
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,7 +37,16 @@ func collectionDeltaPayloadSize(records []VectorRecord) int64 {
 	return size
 }
 
-func (c *Collection) appendDelta(space collectionSpace, records []VectorRecord, size int64) error {
+func (c *Collection) deltaFits(g collectionGenerationState, records []VectorRecord, size int64) bool {
+	writeSize := size + collectionDeltaFrameHead
+	if g.DeltaLength == 0 {
+		writeSize += int64(len(collectionDeltaHeader))
+	}
+	return size <= maxVectorBlobSize && len(records) <= c.config.DeltaMaxRecords-g.DeltaRecords &&
+		writeSize <= c.config.DeltaMaxBytes-g.DeltaLength
+}
+
+func encodeCollectionDelta(records []VectorRecord, size int64) []byte {
 	frame := make([]byte, collectionDeltaFrameHead, int(size)+collectionDeltaFrameHead)
 	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(records)))
 	for _, rec := range records {
@@ -51,35 +61,58 @@ func (c *Collection) appendDelta(space collectionSpace, records []VectorRecord, 
 	}
 	binary.LittleEndian.PutUint32(frame[:4], uint32(size))
 	binary.LittleEndian.PutUint32(frame[4:8], crc32.ChecksumIEEE(frame[collectionDeltaFrameHead:]))
+	return frame
+}
+
+func (c *Collection) appendDelta(space collectionSpace, records []VectorRecord, size int64, textEpoch uint64) error {
 	dir := collectionSpacePath(c.config.Path, space.Spec.ID)
-	length, err := appendCollectionDelta(dir, space, frame)
+	g := space.active()
+	first := g.ID == 0
+	if first {
+		last, _, err := collectionDiskIDs(dir)
+		if err != nil {
+			return err
+		}
+		if last == math.MaxUint64 {
+			return errCollectionIDOverflow
+		}
+		g = collectionGenerationState{ID: last + 1, Parts: []collectionPartRef{}, SyncedTextEpoch: textEpoch}
+	} else if g.SyncedTextEpoch != textEpoch {
+		g.SyncedTextEpoch = 0
+	}
+	length, err := appendCollectionDelta(dir, g, encodeCollectionDelta(records, size))
 	if err != nil {
 		return err
 	}
+	g.DeltaLength = length
+	g.DeltaRecords += len(records)
 	return c.commitCollectionSpace(space.Spec.ID, func(current *collectionSpace) {
-		current.DeltaLength = length
-		current.DeltaRecords += len(records)
+		if first {
+			current.Generations = append(current.Generations, g)
+		} else {
+			current.Generations[len(current.Generations)-1] = g
+		}
 	})
 }
 
-func appendCollectionDelta(dir string, space collectionSpace, frame []byte) (int64, error) {
-	path := collectionDeltaPath(dir, space.Generation)
+func appendCollectionDelta(dir string, g collectionGenerationState, frame []byte) (int64, error) {
+	path := collectionDeltaPath(dir, g.ID)
 	flags := os.O_WRONLY
-	if space.DeltaLength == 0 {
+	if g.DeltaLength == 0 {
 		flags |= os.O_CREATE | os.O_TRUNC
 	}
 	file, err := os.OpenFile(path, flags, 0o600) // #nosec G703
-	if errors.Is(err, os.ErrNotExist) && space.DeltaLength > 0 {
+	if errors.Is(err, os.ErrNotExist) && g.DeltaLength > 0 {
 		return 0, fmt.Errorf("%w: open vector delta: %w", ErrCollectionCorrupt, err)
 	}
 	if err != nil {
 		return 0, err
 	}
-	length, err := writeCollectionDelta(file, space.DeltaLength, frame)
+	length, err := writeCollectionDelta(file, g.DeltaLength, frame)
 	if err = errors.Join(err, file.Close()); err != nil {
 		return 0, err
 	}
-	if space.DeltaLength == 0 {
+	if g.DeltaLength == 0 {
 		err = fsatomic.SyncDir(dir)
 	}
 	return length, err
@@ -127,11 +160,12 @@ func validateCollectionDeltaFile(info os.FileInfo, length int64) error {
 	return nil
 }
 
-func readCollectionDelta(dir string, space collectionSpace) (_ map[Identifier]VectorRecord, retErr error) {
-	if space.DeltaLength == 0 {
-		return nil, nil
+func readCollectionDelta(ctx context.Context, dir string, dims int,
+	g collectionGenerationState) (_ map[Identifier]VectorRecord, retErr error) {
+	if err := collectionContextError(ctx); err != nil || g.DeltaLength == 0 {
+		return nil, err
 	}
-	file, err := os.Open(collectionDeltaPath(dir, space.Generation)) // #nosec G703
+	file, err := os.Open(collectionDeltaPath(dir, g.ID)) // #nosec G703
 	if err != nil {
 		return nil, fmt.Errorf("%w: open vector delta: %w", ErrCollectionCorrupt, err)
 	}
@@ -140,10 +174,10 @@ func readCollectionDelta(dir string, space collectionSpace) (_ map[Identifier]Ve
 	if err != nil {
 		return nil, fmt.Errorf("%w: stat vector delta: %w", ErrCollectionCorrupt, err)
 	}
-	if err := validateCollectionDeltaFile(info, space.DeltaLength); err != nil {
+	if err := validateCollectionDeltaFile(info, g.DeltaLength); err != nil {
 		return nil, err
 	}
-	prefix := &io.LimitedReader{R: file, N: space.DeltaLength}
+	prefix := &io.LimitedReader{R: file, N: g.DeltaLength}
 	var header [len(collectionDeltaHeader)]byte
 	if _, err := io.ReadFull(prefix, header[:]); err != nil {
 		return nil, fmt.Errorf("%w: read vector delta header: %w", ErrCollectionCorrupt, err)
@@ -152,9 +186,12 @@ func readCollectionDelta(dir string, space collectionSpace) (_ map[Identifier]Ve
 		return nil, fmt.Errorf("%w: invalid vector delta header", ErrCollectionCorrupt)
 	}
 	records := make(map[Identifier]VectorRecord)
-	remaining := space.DeltaRecords
+	remaining := g.DeltaRecords
 	for prefix.N > 0 && remaining > 0 {
-		count, err := readCollectionDeltaFrame(prefix, space.Spec.Dims, records)
+		if err := collectionContextError(ctx); err != nil {
+			return nil, err
+		}
+		count, err := readCollectionDeltaFrame(ctx, prefix, dims, records)
 		if err != nil {
 			return nil, err
 		}
@@ -163,10 +200,10 @@ func readCollectionDelta(dir string, space collectionSpace) (_ map[Identifier]Ve
 	if remaining != 0 || prefix.N != 0 {
 		return nil, fmt.Errorf("%w: vector delta prefix or record count mismatch", ErrCollectionCorrupt)
 	}
-	return records, nil
+	return records, collectionContextError(ctx)
 }
 
-func readCollectionDeltaFrame(prefix *io.LimitedReader, dims int,
+func readCollectionDeltaFrame(ctx context.Context, prefix *io.LimitedReader, dims int,
 	records map[Identifier]VectorRecord) (int, error) {
 	var header [collectionDeltaFrameHead]byte
 	if _, err := io.ReadFull(prefix, header[:]); err != nil {
@@ -189,6 +226,9 @@ func readCollectionDeltaFrame(prefix *io.LimitedReader, dims int,
 		return 0, fmt.Errorf("%w: invalid vector delta frame record count", ErrCollectionCorrupt)
 	}
 	for range count {
+		if err := collectionContextError(ctx); err != nil {
+			return 0, err
+		}
 		rec, err := decodeCollectionDeltaRecord(data, dims)
 		if err != nil {
 			return 0, err

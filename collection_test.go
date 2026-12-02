@@ -14,6 +14,40 @@ func collectionTestDoc(id, text string) *Document {
 	return NewDocument(id).AddField(NewTextField("body", text))
 }
 
+func TestCollectionSmallPartUsesFlatWithoutNativeLibrary(t *testing.T) {
+	cfg := DefaultCollectionConfig(t.TempDir())
+	cfg.LibraryPath = "nonexistent-usarch-library"
+	c := deltaOpenWriter(t, cfg)
+	deltaCheck(t, c.CreateVectorSpace(VectorSpaceSpec{ID: deltaTestSpace, Dims: 2, FlatThreshold: 2}))
+	_, err := c.UpsertDocuments([]*Document{collectionTestDoc("a", "text")}, "1")
+	deltaCheck(t, err)
+	deltaCheck(t, c.UpsertVectors(deltaTestSpace, []VectorRecord{deltaVector("a", 1, 0)}))
+	cold := deltaRead(t, c)
+	deltaSearch(t, cold, deltaTestSpace, "a")
+	deltaCheck(t, cold.Close())
+	deltaCheck(t, c.CompactVectors())
+	g := deltaCheckState(t, c, 2, 0)
+	if len(g.Parts) != 1 || g.Parts[0].Format != vectorBackendFlatName {
+		t.Fatalf("want one flat part, got %+v", g.Parts)
+	}
+	deltaCheck(t, VerifyCollection(context.Background(), cfg))
+	deltaSearch(t, deltaRead(t, c), deltaTestSpace, "a")
+}
+
+func TestCollectionFlatPartChecksum(t *testing.T) {
+	c, specs, _ := gcCollection(t, vectorBackendFlatName)
+	space := c.spaces[specs[0].ID]
+	ref := space.active().Parts[0]
+	path := collectionPartVecPath(collectionSpacePath(c.config.Path, space.Spec.ID), ref.ID)
+	data, err := os.ReadFile(path) // #nosec G703
+	deltaCheck(t, err)
+	data[len(data)-1] ^= 1
+	deltaCheck(t, os.WriteFile(path, data, 0o600)) // #nosec G703
+	if err := VerifyCollection(context.Background(), c.config, space.Spec.ID); !errors.Is(err, ErrCollectionCorrupt) {
+		t.Fatalf("accepted a corrupt flat body: %v", err)
+	}
+}
+
 func TestCollectionIndependentVectorSpacesAndRevisions(t *testing.T) {
 	root := t.TempDir()
 	config := DefaultCollectionConfig(root)
@@ -205,6 +239,9 @@ func TestCollectionUSearchStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := collection.UpsertVectors(spec.ID, []VectorRecord{{ID: revs[0].ID, Revision: revs[0].Revision, Vector: []float32{1, 0}}, {ID: revs[1].ID, Revision: revs[1].Revision, Vector: []float32{0, 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.CompactVectors(spec.ID); err != nil {
 		t.Fatal(err)
 	}
 	r, err := collection.Reader()

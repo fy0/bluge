@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,8 +33,8 @@ func TestCollectionRevisionMetadataSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer latest.Close()
-	if old.revisions != nil || latest.revisions != nil {
-		t.Fatal("opening readers loaded document revisions")
+	if len(old.views)+len(old.metas)+len(latest.views)+len(latest.metas) != 0 {
+		t.Fatal("opening readers loaded vector parts")
 	}
 	pending, err := latest.PendingVectors(context.Background(), specs[0].ID, "", 10)
 	if err != nil || !reflect.DeepEqual(pending, revisions) {
@@ -116,25 +117,22 @@ func TestCollectionTextWritesKeepManifestStatic(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if reopened.revisions != nil {
-		t.Fatal("opening the writer loaded document revisions")
-	}
 	r, err := reopened.Reader(specs[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	count, err := r.Count()
-	if err != nil || count != 1 || r.revisions != nil {
-		t.Fatalf("text reader state: count=%d revisions=%v err=%v", count, r.revisions, err)
+	if err != nil || count != 1 || len(r.views)+len(r.metas) != 0 {
+		t.Fatalf("text reader state: count=%d views=%d metas=%d err=%v", count, len(r.views), len(r.metas), err)
 	}
 	iterator, err := r.Search(context.Background(), NewAllMatches(NewTermQuery("changed").SetField("body")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	match, err := iterator.Next()
-	if err != nil || match == nil || r.revisions != nil {
-		t.Fatalf("text search loaded revisions: match=%v revisions=%v err=%v", match, r.revisions, err)
+	if err != nil || match == nil || len(r.views)+len(r.metas) != 0 {
+		t.Fatalf("text search loaded vector state: match=%v views=%d metas=%d err=%v", match, len(r.views), len(r.metas), err)
 	}
 	pending, err := r.PendingVectors(context.Background(), specs[0].ID, "", 10)
 	want := []DocumentRevision{{ID: "a", Revision: "changed-input"}}
@@ -261,7 +259,7 @@ func TestCollectionRejectsReservedRevisionField(t *testing.T) {
 func TestCollectionStatusDoesNotReadVectorPayload(t *testing.T) {
 	c, specs, _ := gcCollection(t, "flat")
 	space := c.spaces[specs[0].ID]
-	indexPath, _ := collectionGenerationFiles(collectionSpacePath(c.config.Path, space.Spec.ID), space.Generation)
+	indexPath := collectionPartVecPath(collectionSpacePath(c.config.Path, space.Spec.ID), space.active().Parts[0].ID)
 	info, err := os.Stat(indexPath)
 	if err != nil {
 		t.Fatal(err)
@@ -281,5 +279,12 @@ func TestCollectionStatusDoesNotReadVectorPayload(t *testing.T) {
 	pending, err := reader.PendingVectors(context.Background(), space.Spec.ID, "", 10)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("metadata pagination: %v, %v", pending, err)
+	}
+	if len(reader.metas) != 1 || len(reader.views) != 0 {
+		t.Fatal("metadata-only requests opened a vector view")
+	}
+	request := NewVectorSearchRequest(space.Spec.Field, []float32{1, 0})
+	if _, err := reader.SearchVectorRequest(context.Background(), space.Spec.ID, request); !errors.Is(err, ErrCollectionCorrupt) {
+		t.Fatalf("vector search accepted a corrupt payload: %v", err)
 	}
 }
