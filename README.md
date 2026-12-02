@@ -327,7 +327,7 @@ callbacks into Go. The USearch native library is built and published
 independently by the `usearch-ffi` GitHub Actions workflow; it is not compiled
 by `go build`.
 
-### Independent Vector Spaces
+### Collection v5
 
 The `Collection` API shares one BM25 corpus across independently
 published embedding models. `collection.Reader("model-a")` and
@@ -338,15 +338,21 @@ embedding inputs change. `PendingVectors` lists missing or stale embeddings.
 Model execution, migration, traffic switching, and rollback stay with the
 application.
 
-A Collection v4 vector space has a Base generation and an append-only Flat Delta.
-`spec.json` atomically commits new generations and the visible Delta prefix.
-`CompactVectors` merges the Delta and removes stale vectors. Maintenance reclaims
-obsolete generations while preserving those held by readers, including across
-processes. `VerifyCollection` checks metadata, file sizes, and committed Delta CRCs.
-Document revisions commit atomically with text; readers load vector snapshots
-lazily. Spaces can override the default backend and native quantization. The
-native adapter requires ABI 5. See the
-[Collection usage and storage guide](docs/separate-vector-storage-experiment.md).
+Collection v5 stores immutable `part-*.{vec,meta}` files and an append-only Delta.
+Flat payloads and part metadata are read-only mmap data, without a per-vector Go
+heap copy. `SegmentMaxVectors: 0` keeps one part (a single graph for USearch
+without a `FlatThreshold`); positive limits enable multiple parts. An optional
+`FlatThreshold` keeps small USearch parts in exact Flat format. Each space can
+also use only Flat and need no native library.
+
+`spec.json` atomically commits generations and the visible Delta prefix. When
+nonzero `SyncedTextEpoch` matches the text snapshot, vector search opens without scanning
+document revisions. `CompactVectors` merges Delta and removes stale vectors.
+Maintenance respects reader leases and reclaims shared parts only when no retained
+generation references them. `VerifyCollection` checks metadata, part files, and
+committed Delta frames. USearch requires ABI 5. See the
+[Collection vector ingest guide](docs/collection-vector-ingest.md) and the
+[Collection storage reference](docs/separate-vector-storage-experiment.md).
 
 ### BM25 Scoring Modes
 

@@ -1,4 +1,4 @@
-# Collection Vector Storage
+# Collection v5 Vector Storage
 
 `Collection` provides one BM25 corpus with independent vector spaces. A vector
 space has a stable ID such as `e5-base-v1` and immutable dimension, metric, and
@@ -7,6 +7,7 @@ The application selects models and decides when to switch traffic between spaces
 
 ```go
 config := bluge.DefaultCollectionConfig("./kb")
+config.VectorStorage = "flat" // Pure Go, exact search.
 collection, _ := bluge.OpenCollection(config)
 defer collection.Close()
 
@@ -23,61 +24,95 @@ hits, _ := reader.SearchVectorRequest(ctx, "model-a-v1",
     bluge.NewVectorSearchRequest("embedding", query).SetK(10))
 ```
 
-The text index is stored under `text/`. The collection-level `collection.json`
-stores only the format version, corpus identity, and default vector storage.
-Each vector space has a `spec.json` under
-`vectors/space-<id>/`, containing its specification, effective backend and
-quantization, ordered generation list, and committed Delta length and record count.
+## Disk Layout
 
-Generation numbers use 20 decimal digits:
+```text
+<root>/
+  collection.json
+  text/
+  vectors/space-<id>/
+    spec.json
+    part-<20d>.vec
+    part-<20d>.meta
+    delta-<20d>.log
+    lease-<20d>.lock
+```
 
-* `index-<generation>` contains the native HNSW or exact vector data.
-* `metadata-<generation>.json` contains the space specification, vector revisions,
-  index file size, and native key mapping when applicable.
-* `delta-<generation>.log`, when present, stores batches of float32 vector updates
-  in CRC32-protected frames. A reader only reads its committed prefix.
+`collection.json` stores format version **5**, the corpus identity, and default
+vector storage. `text/` is the BM25 index. Opening a Collection does not migrate
+older formats. Part IDs and generation IDs are independent; both use 20 decimal
+digits in filenames. Files in a space have these roles:
 
-`spec.json` is the sole vector commit point. New Base files and Delta appends are
-synced before it is atomically replaced. Readers pin the latest Base generation
-and the committed Delta length together. An append after a crash first truncates
+| File | Contents |
+| --- | --- |
+| `spec.json` | Version, corpus ID, immutable space specification, effective backend and quantization, `next_part_id`, and ordered `generations`. Each generation lists `parts` (ID, format, row count and file sizes), optional `delta_length` / `delta_records`, and optional `synced_text_epoch`. |
+| `part-<20d>.vec` | Immutable vector payload: a native USearch HNSW graph or compact `BCFL` v1 exact Float32 rows. Flat vectors are read from a read-only mmap; USearch opens a zero-copy buffer view of the mapped native payload. |
+| `part-<20d>.meta` | Immutable `BCMT` v1 metadata for lookup by part-local key or document ID, including revisions. Readers use a read-only mmap instead of retaining a per-document Go heap map. |
+| `delta-<20d>.log` | Optional per-generation append-only float32 updates in CRC32-protected frames. Readers consume only the committed prefix; the decoded Delta uses Go heap. |
+| `lease-<20d>.lock` | Per-generation kernel lock file for reader leases, keyed by generation ID like the Delta. |
+
+`spec.json` is the sole vector commit point. New parts and Delta appends are
+synced before atomic catalog replacement. Readers pin the active generation
+and its committed Delta length together. An append after a crash first truncates
 any uncommitted tail; it never modifies the committed prefix. Consolidation
-publishes a new generation without modifying the retired generation's Delta.
+publishes a new generation without modifying the retired generation's Delta or
+any part already published. Several generations can reference the same part.
+
+## Revisions, Ingestion, and Search
 
 Each document stores its revision in the internal `_collection_revision` field.
 The revision and text commit atomically in one text batch; callers cannot supply
 that reserved field. Document writes and deletes do not acquire `generations.lock`.
-Readers capture a text snapshot and pinned vector generations. Vector searches,
-`PendingVectors`, and `VectorStatus` load and cache revisions from that reader's
-text snapshot on first use. Opening a reader and running text searches do not scan
-document revisions.
+Readers capture a text snapshot and pin vector generations without mapping parts
+or scanning revisions on open. On first vector search or `VectorStatus`, a nonzero
+`SyncedTextEpoch` equal to the reader's text epoch avoids scanning text revisions.
+On mismatch, reconciliation uses one streaming `PostingsIterator` pass, or ID
+point lookups for a space with only a small Delta. `PendingVectors` enumerates
+text IDs to report missing or stale embeddings for backfill. Neither
+`VectorStatus` nor `PendingVectors` needs to open `.vec` payloads.
 
 By default, text updates create a fresh revision, so an older embedding is
 excluded until the caller writes a vector with the new revision. Alternatively,
 pass one nonempty embedding input version per document:
 `collection.UpsertDocuments(documents, versions...)`. Keeping that version
 preserves vectors when only unrelated metadata changes; change it when embedding
-inputs change. `UpsertVectors` rejects stale revisions and normally appends to
-the Delta. The first write or a write exceeding `DeltaMaxRecords` (default 4096)
-or `DeltaMaxBytes` (default 32 MiB) publishes a merged Base. `CompactVectors()`
-can merge earlier and remove stale vectors, optionally in named spaces only.
-`PendingVectors` reports missing or stale embeddings; the application runs
-models and manages retry queues.
+inputs change. `UpsertVectors` point-checks revisions and rejects a batch with
+conflicts. A small first write publishes generation 1 with `parts: []` and a
+committed Delta. Writes exceeding `DeltaMaxRecords` (default 4,096),
+`DeltaMaxBytes` (default 32 MiB), or the 64 MiB frame payload limit consolidate.
+`CompactVectors()` can merge earlier and remove stale vectors, optionally in
+named spaces only. With multiple parts, a stream overflow shares intact full
+parts rather than rewriting the corpus. See the
+[vector ingest guide](collection-vector-ingest.md) for ingestion recipes.
 
 `collection.Reader("model-a-v1")` and
 `bluge.OpenCollectionReader(config, "model-a-v1")` load catalogs and pin generations
 only for the requested names. Omit names to select all registered spaces.
-Searches merge Base hits and exact Delta hits. A Delta ID supersedes its Base
-entry even when the Delta revision is stale. Revision and Delta exclusions
-intersect with business filters, including prepared filters.
+Vector searches query parts concurrently and merge their results with exact
+Delta hits. A Delta ID supersedes older part entries even when the Delta
+revision is stale. Revision exclusions intersect with business filters. A
+`PreparedVectorFilter` caches a plan per part for reuse by the same reader;
+when more than half of a part's slots match (but not all), the plan uses the
+complement as an exclusion list (`search_excluded` for USearch).
 
 Set `CollectionConfig.VectorStorage` to `"flat"` for a cgo-free exact-search
 backend. The default `"usearch"` mode loads the native library through
 `LibraryPath` or `BLUGE_USEARCH_LIBRARY_PATH` and requires `ABI_VERSION == 5`.
 Each `VectorSpaceSpec` can override `Storage` and, for USearch, `Quantization`
 (`f32`, `f16`, `bf16`, or `i8`). If omitted, native spaces inherit
-`USearchOptions.Quantization` at creation (`f32` by default). Nonempty native
-Base indexes are mapped as zero-copy buffer views. The Collection disk format
-is version 4; version 3 directories are not supported.
+`USearchOptions.Quantization` at creation (`f32` by default).
+`SegmentMaxVectors: 0` keeps one materialized part (a single HNSW graph for
+USearch with `FlatThreshold: 0`). Set a positive limit for multiple parts;
+`bluge.DefaultCollectionMultiSegmentMaxVectors` (65,536) is the recommended
+starting point. In USearch spaces, an optional `FlatThreshold: 2048` keeps
+parts with fewer than 2,048 rows in Flat format, promoting them to HNSW when
+a merge reaches the threshold. Flat spaces do not take a quantization or threshold.
+
+When consolidation rewrites a native part, incremental graph reuse requires
+matching graph options and at least 256 live vectors. Both current removals
+and accumulated dead slots after the merge must stay at or below 20%; above
+the limit the rewritten part is rebuilt. Text deletes hide stale vectors from
+search but do not trigger compaction by themselves.
 
 ## Generation Maintenance
 
@@ -85,9 +120,9 @@ Publication attempts maintenance of that space; opening a writer maintains all
 spaces. Only the current generation and older generations held by readers are
 retained. Both `Collection.Reader` and `OpenCollectionReader` acquire shared
 kernel file locks for **all** selected spaces before returning, even when vectors
-will only be loaded much later. `Close` releases them after closing native handles;
-process termination also releases them. No PID timeout or in-process reference
-count determines whether a generation is safe to delete.
+will only be loaded much later. `Close` releases them after closing native handles
+and mappings; process termination also releases them. No PID timeout or
+in-process reference count determines whether a generation is safe to retire.
 
 `generations.lock` is a permanent coordinator inode. Discovery, reader lease
 acquisition, spec publication, and retirement use this lock. Maintenance also
@@ -103,26 +138,26 @@ result, err = collection.Maintain(ctx, "model-a-v1")
 result, err = bluge.MaintainCollection(ctx, config)
 // UpsertVectors returning nil means committed. Cleanup errors are separate:
 maintenanceErr := collection.LastMaintenanceError()
-// Metadata, file-size and committed Delta verification (all spaces by default):
+// Part metadata, payload validation and committed Delta verification:
 err = bluge.VerifyCollection(ctx, config, "model-a-v1")
 ```
 
-Maintenance validates the selected specifications, generation ordering, and
-referenced file presence before reclamation. A missing `spec.json` in a directory
-containing generation files is corruption; maintenance preserves those files.
-Obsolete unpinned generations are
-removed from `spec.json` atomically, then their files are deleted. Abandoned
-`.pending-*` directories and uncommitted generation files are reclaimed on
-reopen or the next maintenance pass. Maintenance is idempotent and preserves
-unknown files.
+Maintenance validates the selected catalogs and referenced file presence before
+reclamation. A missing `spec.json` in a directory containing managed vector
+files is corruption; maintenance preserves those files. Obsolete unpinned
+generations are removed from `spec.json` atomically, then their leases and Delta
+logs are reclaimed. Shared parts use catalog-based reference tracking: a part's
+`.vec` and `.meta` files are removed only after no retained generation references
+the part. This also preserves parts shared with the current generation. Abandoned
+`.pending-*` directories and unreferenced files with managed names are reclaimed
+on writer reopen or the next maintenance pass; unknown files are preserved.
 
-`VerifyCollection` checks retained generation metadata, corpus and space identity,
-native key mappings, recorded index sizes, and the latest generation's committed
-Delta frames. Native index dimensions and row counts are checked when opening
-the Base index. `VectorStatus` and `PendingVectors` decode the committed Delta
-but do not load the Base vector payload. Verification holds the coordinator while
-reading selected metadata and Delta frames, blocking publication and new reader
-creation; existing readers can keep querying.
+`VerifyCollection` checks corpus and space identity, retained generation catalogs,
+part sizes and headers, `BCMT` and `BCFL` checksums, and every retained generation's
+committed Delta frames. Shared parts are checked once. Native payloads receive
+header checks, not a full graph-integrity scan; opening a native view also checks
+its dimensions and live row count. Verification holds the coordinator, blocking
+publication and new reader creation; existing readers can keep querying.
 
 An automatic maintenance error leaves an already published vector generation
 committed. `LastMaintenanceError` exposes it; an explicit `Maintain` returns the
@@ -134,9 +169,9 @@ briefly open handles and does not delete the target before replacement.
 
 ## Reproducible Benchmark
 
-The simplification and 10,000-row before/after results are recorded in
-[the 2026-10-17 report](collection-simplification-20261017.md). It compares the
-previous two-generation retention policy with current-only retention plus reader pins.
+The [2026-10-17 report](collection-simplification-20261017.md) is historical: it
+compares the previous two-generation retention policy with current-only retention
+plus reader pins and does not measure the v5 layout.
 
 ```bash
 BLUGE_USEARCH_LIBRARY_PATH=/absolute/path/to/vector_engine.dll \
@@ -146,8 +181,8 @@ BLUGE_USEARCH_LIBRARY_PATH=/absolute/path/to/vector_engine.dll \
 The opt-in `TestCollectionStorageBenchmark` defaults to 100,000 synthetic documents,
 768 float32 dimensions, cosine, HNSW 16/128/64, batches of 10,000, 20 rounds updating
 1% of documents chosen randomly with a fixed seed (unique within each round),
-and 64 independent queries per model. It runs Embedded USearch,
-sidecar USearch, and Collection with one and two models. Each case has one shared
+and 64 independent queries per model. It runs Embedded USearch and Collection
+with one and two models. Each case has one shared
 text index. Background merging is explicitly disabled in all cases; actual segment
 and deletion counts are recorded before and after updates. This isolates storage
 and update behavior from nondeterministic merge scheduling, and does not represent
@@ -156,7 +191,7 @@ a fully merged production index.
 Every case produces `report.json`, query worker configuration/results, and index
 files. Query workers are fresh processes; OS page caches are not evicted. Open,
 first query per model, 192 resident timings per model, p50/p95, and per-query recall
-against the existing Flat exact backend are separate. `process_ms` is the entire
+against exact Flat ground truth are separate. `process_ms` is the entire
 worker lifetime including Flat validation, **not** a cold-start latency.
 Windows query timings use `QueryPerformanceCounter`, because the Go clock can
 round short queries to zero on this platform. Other platforms use Go's monotonic
@@ -167,9 +202,9 @@ incorrect key mappings from being misinterpreted as ordinary ANN recall loss.
 
 Sizes are logical bytes. In initial/final summaries, embedded native payload and encoded mapping/envelope
 bytes are subtracted from the shared segment container; its residual includes
-text, shared segment headers, and snapshots. Collection vector sizes include Base
-and Delta files. The current Delta's uncommitted tail counts as temporary; an
-older pinned Delta file counts in full as history. JSON mappings and control
+text, shared segment headers, and snapshots. Collection vector sizes include
+`.vec` and Delta files. The current Delta's uncommitted tail counts as temporary;
+an older pinned Delta file counts in full as history. Part metadata and catalog
 files are counted separately. Disk peaks are sampled every 5 ms and can miss
 short-lived peaks. Resident vector memory and filesystem allocation granularity
 are outside these disk measurements. An additional Collection pin probe performs
@@ -196,17 +231,6 @@ sharing so observation does not prevent the atomic replacement it is measuring.
 Directory sampling also uses delete sharing. Sampling still has observation
 overhead, and Windows name replacement may require the bounded sharing retry.
 
-Archive and validate a completed six-case run without copying its large indices:
-
-```bash
-node docs/summarize-collection-benchmark.mjs tmp/storage-experiment \
-  docs/benchmarks/storage-experiment
-```
-
-The archive includes raw reports, individual query timings and recalls, execution
-logs, derived totals, and final generation lists. The derived retain-all total
-sums the measured current payload and mapping sizes of every build/update
-generation; it is not a separate no-GC timing experiment.
-Additional completed run roots can be supplied after the archive path; later
-roots replace earlier cases by name, and all source logs and provenance are kept.
-The validator refuses partial cases or inconsistent workload/library settings.
+For current runs, keep the per-case `report.json`, worker results, and run logs.
+The historical six-case archive summarizer does not accept the current four-case
+output.
