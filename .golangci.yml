@@ -165,7 +165,7 @@ linters:
 
       # Vector sidecar paths come from the trusted index configuration and are
       # used directly for persistence; they are not derived from query input.
-      - path: ^vector_(flat|usearch)\.go$
+      - path: ^vector_(flat|usearch(_delta)?)\.go$
         linters:
           - gosec
         text: G703

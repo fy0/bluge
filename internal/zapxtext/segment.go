@@ -29,6 +29,8 @@ import (
 	index "github.com/blevesearch/bleve_index_api"
 	mmap "github.com/blevesearch/mmap-go"
 	segment "github.com/blevesearch/scorch_segment_api/v2"
+
+	"github.com/fy0/bluge/internal/blugeidx"
 )
 
 const reflectStaticSizeSegmentBase = int(unsafe.Sizeof(SegmentBase{}))
@@ -283,12 +285,13 @@ func readFieldSections(reader *memUvarintReader) ([]uint64, error) {
 		return nil, err
 	}
 	sections := make([]uint64, NumSections)
-	for len(entries) != 0 {
-		sectionType := binary.BigEndian.Uint16(entries)
+	for len(entries) >= entrySize {
+		entry := entries[:entrySize]
+		sectionType := binary.BigEndian.Uint16(entry)
 		if sectionType >= NumSections {
 			return nil, fmt.Errorf("invalid field section type %d", sectionType)
 		}
-		sections[sectionType] = binary.BigEndian.Uint64(entries[2:entrySize])
+		sections[sectionType] = binary.BigEndian.Uint64(entry[2:])
 		entries = entries[entrySize:]
 	}
 	return sections, nil
@@ -470,7 +473,7 @@ func (sb *SegmentBase) DocNumbers(ids []string) (*roaring.Bitmap, error) {
 	if len(ids) == 0 {
 		return rv, nil
 	}
-	idDict, err := sb.dictionary("_id")
+	idDict, err := sb.dictionary(blugeidx.IDFieldName)
 	if err != nil {
 		return nil, err
 	}

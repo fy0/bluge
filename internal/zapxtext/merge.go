@@ -25,6 +25,7 @@ import (
 	index "github.com/blevesearch/bleve_index_api"
 	seg "github.com/blevesearch/scorch_segment_api/v2"
 
+	"github.com/fy0/bluge/internal/blugeidx"
 	blugeseg "github.com/fy0/bluge/segment"
 )
 
@@ -307,9 +308,9 @@ func mergeFields(segments []*SegmentBase) (bool, []string, map[string]index.Fiel
 	}
 
 	rv := make([]string, 0, len(fieldsExist))
-	rv = append(rv, "_id")
+	rv = append(rv, blugeidx.IDFieldName)
 	for k := range fieldsExist {
-		if k != "_id" {
+		if k != blugeidx.IDFieldName {
 			rv = append(rv, k)
 		}
 	}
