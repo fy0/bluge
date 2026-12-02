@@ -323,6 +323,19 @@ func (s *Writer) syncPersister() error {
 	return <-done
 }
 
+// SyncSnapshot prevents an epoch acquired from this writer from being reused after a restart.
+func (s *Writer) SyncSnapshot(epoch uint64) error {
+	if atomic.LoadUint64(&s.stats.LastPersistedEpoch) >= epoch {
+		return nil
+	}
+	s.mutationLock.RLock()
+	defer s.mutationLock.RUnlock()
+	if s.closing {
+		return segment.ErrClosed
+	}
+	return s.syncPersister()
+}
+
 // Batch applies a batch of changes to the index atomically
 func (s *Writer) Batch(batch *Batch) (err error) {
 	s.mutationLock.RLock()

@@ -28,6 +28,11 @@ func (plan embeddedMergePlan) incrementalBase(options USearchVectorOptions) int 
 		!usearchPayloadMatchesOptions(base.Data, int(plan.dimensions), VectorSimilarity(plan.similarity), options) {
 		return -1
 	}
+	present, deleted, ok := usearchPayloadDeadSlots(base.Data)
+	totalSlots := present + deleted
+	if !ok || present != uint64(total) || (uint64(plan.live) < totalSlots && totalSlots-uint64(plan.live) > totalSlots/5) {
+		return -1
+	}
 	return baseIdx
 }
 
@@ -62,8 +67,16 @@ func usearchDenseHeaderMatches(head []byte, dimensions int, similarity VectorSim
 	scalar := serializedUSearchScalar(quantization)
 	return head != nil && string(head[:7]) == vectorBackendUSearchName && metric != 0 && head[13] == metric &&
 		scalar != 0 && head[14] == scalar &&
-		binary.LittleEndian.Uint64(head[25:33]) == 0 &&
-		binary.LittleEndian.Uint64(head[33:41]) == uint64(dimensions)
+		binary.LittleEndian.Uint64(head[33:41]) == uint64(dimensions) &&
+		head[41] == 0
+}
+
+func usearchPayloadDeadSlots(data []byte) (present, deleted uint64, ok bool) {
+	head := usearchPayloadHeader(data)
+	if head == nil {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint64(head[17:25]), binary.LittleEndian.Uint64(head[25:33]), true
 }
 
 func serializedUSearchMetric(similarity VectorSimilarity) byte {

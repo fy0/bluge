@@ -167,18 +167,21 @@ func TestCollectionSharedPartGC(t *testing.T) {
 	cfg := DefaultCollectionConfig(t.TempDir())
 	cfg.VectorStorage = vectorBackendFlatName
 	c := deltaOpenWriter(t, cfg)
-	spec := VectorSpaceSpec{ID: deltaTestSpace, Dims: 2, SegmentMaxVectors: 2}
+	spec := VectorSpaceSpec{ID: deltaTestSpace, Dims: 2, SegmentMaxVectors: 4}
 	deltaCheck(t, c.CreateVectorSpace(spec))
 	_, err := c.UpsertDocuments([]*Document{
-		collectionTestDoc("a", "a"), collectionTestDoc("b", "b"), collectionTestDoc("c", "c"), collectionTestDoc("d", "d"),
-	}, "1", "1", "1", "1")
+		collectionTestDoc("a", "a"), collectionTestDoc("b", "b"), collectionTestDoc("c", "c"),
+		collectionTestDoc("d", "d"), collectionTestDoc("e", "e"), collectionTestDoc("f", "f"),
+	}, "1", "1", "1", "1", "1", "1")
 	deltaCheck(t, err)
-	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("a", 1, 0), deltaVector("b", 1, 0), deltaVector("c", 1, 0)}))
+	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{
+		deltaVector("a", 1, 0), deltaVector("b", 1, 0), deltaVector("c", 1, 0), deltaVector("d", 1, 0), deltaVector("e", 1, 0),
+	}))
 	deltaCheck(t, c.CompactVectors())
 	base := deltaCheckState(t, c, 2, 0)
 	old := deltaRead(t, c)
 	deltaSearch(t, old, spec.ID, "a", "b", "c")
-	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("d", 0, 1)}))
+	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("f", 0, 1)}))
 	deltaCheck(t, c.CompactVectors())
 	shared := deltaCheckState(t, c, 3, 0)
 	if len(base.Parts) != 2 || len(shared.Parts) != 2 || shared.Parts[0] != base.Parts[0] || shared.Parts[1] == base.Parts[1] {
@@ -200,7 +203,7 @@ func TestCollectionSharedPartGC(t *testing.T) {
 	deltaSearch(t, latest, spec.ID, "a", "b", "c")
 	status, err := latest.VectorStatus(ctx, spec.ID)
 	deltaCheck(t, err)
-	if status.ValidVectors != 4 || status.StaleVectors != 0 {
+	if status.ValidVectors != 6 || status.StaleVectors != 0 {
 		t.Fatalf("invalid active generation: %+v", status)
 	}
 	deltaCheck(t, c.UpsertVectors(spec.ID, []VectorRecord{deltaVector("a", -1, 0)}))

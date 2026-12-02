@@ -19,11 +19,17 @@ import (
 )
 
 const (
-	collectionPartPrefix = "part-"
-	collectionVecSuffix  = ".vec"
-	collectionMetaSuffix = ".meta"
-	collectionFlatMagic  = "BCFL\x01\x00\x00\x00"
-	collectionFlatHeader = 32
+	collectionPartPrefix          = "part-"
+	collectionVecSuffix           = ".vec"
+	collectionMetaSuffix          = ".meta"
+	collectionFlatMagic           = "BCFL\x01\x00\x00\x00"
+	collectionFlatHeader          = 32
+	collectionIncrementalMinBase  = 256
+	collectionPartMetadataError   = "invalid part metadata row"
+	collectionNativePartSizeError = "native collection part dimensions or count mismatch"
+	collectionGetVectorAction     = "get collection vector"
+	collectionNativeSaveAction    = "save"
+	collectionNativeReserveAction = "reserve"
 )
 
 type collectionPartRef struct {
@@ -63,7 +69,7 @@ func openCollectionPart(config CollectionConfig, space collectionSpace, ref coll
 			return nil, err
 		}
 	}
-	p, err := openCollectionPartVectors(config, space, ref)
+	p, err := openCollectionPartVectors(config, space, ref, false)
 	if err != nil {
 		if ownsMeta {
 			err = errors.Join(err, meta.Close())
@@ -74,7 +80,8 @@ func openCollectionPart(config CollectionConfig, space collectionSpace, ref coll
 	return p, nil
 }
 
-func openCollectionPartVectors(config CollectionConfig, space collectionSpace, ref collectionPartRef) (*collectionPart, error) {
+func openCollectionPartVectors(config CollectionConfig, space collectionSpace, ref collectionPartRef,
+	allowRequantization bool) (*collectionPart, error) {
 	dir := collectionSpacePath(config.Path, space.Spec.ID)
 	mm, file, err := mapCollectionPartFile(collectionPartVecPath(dir, ref.ID), ref.VecSize, 1)
 	if err != nil {
@@ -82,7 +89,9 @@ func openCollectionPartVectors(config CollectionConfig, space collectionSpace, r
 	}
 	p := &collectionPart{vecMM: mm, vecFile: file, spec: space.Spec}
 	if err := validateCollectionPartHeader(mm, space, ref); err != nil {
-		return nil, errors.Join(err, p.Close())
+		if !allowRequantization || ref.Format != vectorBackendUSearchName || !collectionNativeMergeHeaderMatches(mm, space.Spec) {
+			return nil, errors.Join(err, p.Close())
+		}
 	}
 	if ref.Format == vectorBackendUSearchName {
 		if err := p.openNative(config.LibraryPath, int(ref.Count)); err != nil {
@@ -102,7 +111,7 @@ func (p *collectionPart) openNative(libraryPath string, count int) error {
 		return fmt.Errorf("%w: view native collection part failed", ErrCollectionCorrupt)
 	}
 	if api.dimensions(p.handle) != p.spec.Dims || api.size(p.handle) != count {
-		return fmt.Errorf("%w: native collection part dimensions or count mismatch", ErrCollectionCorrupt)
+		return fmt.Errorf("%w: %s", ErrCollectionCorrupt, collectionNativePartSizeError)
 	}
 	return nil
 }
@@ -150,6 +159,17 @@ func validateCollectionPartHeader(data []byte, space collectionSpace, ref collec
 	return fmt.Errorf("%w: invalid %s part %d header", ErrCollectionCorrupt, ref.Format, ref.ID)
 }
 
+func collectionNativeMergeHeaderMatches(data []byte, spec VectorSpaceSpec) bool {
+	for _, quantization := range [...]VectorQuantization{
+		VectorQuantizationF32, VectorQuantizationF16, VectorQuantizationBF16, VectorQuantizationI8,
+	} {
+		if usearchPayloadHeaderMatches(data, spec.Dims, spec.Similarity, quantization) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectionFlatHeaderMatches(data []byte, spec VectorSpaceSpec, count uint32) bool {
 	size, ok := collectionFlatSize(count, spec.Dims)
 	return ok && len(data) == size && string(data[:8]) == collectionFlatMagic &&
@@ -191,7 +211,7 @@ func verifyCollectionPart(dir string, space collectionSpace, ref collectionPartR
 
 func (p *collectionPart) readVector(key uint64, dst []float32) error {
 	if p.handle != nil {
-		return usearchNativeStatus(p.api, p.handle, p.api.get(p.handle, key, dst), "get collection vector")
+		return usearchNativeStatus(p.api, p.handle, p.api.get(p.handle, key, dst), collectionGetVectorAction)
 	}
 	stride := p.spec.Dims * embeddedFloat32Bytes
 	start := collectionFlatHeader + int(key-1)*stride
@@ -199,33 +219,135 @@ func (p *collectionPart) readVector(key uint64, dst []float32) error {
 	return nil
 }
 
-func (p *collectionPart) search(query []float32, k int, stale *roaring.Bitmap,
-	candidates map[Identifier]struct{}) ([]VectorHit, error) {
-	k = min(k, p.meta.Count())
-	if p.handle != nil {
-		return p.searchNative(query, k, stale, candidates)
-	}
-	return p.searchFlat(query, k, stale, candidates)
-}
-
 func collectionKeyStale(stale *roaring.Bitmap, key uint64) bool {
 	return stale != nil && stale.Contains(uint32(key))
 }
 
-func (p *collectionPart) searchFlat(query []float32, k int, stale *roaring.Bitmap,
-	candidates map[Identifier]struct{}) ([]VectorHit, error) {
+type collectionFilterMode uint8
+
+const (
+	collectionFilterEmpty collectionFilterMode = iota
+	collectionFilterAll
+	collectionFilterAllowed
+	collectionFilterExcluded
+)
+
+type collectionPreparedPartFilter struct {
+	mode    collectionFilterMode
+	corrupt bool
+	keys    []uint64
+}
+
+func (p *collectionPart) prepareFilter(stale *roaring.Bitmap, candidates map[Identifier]struct{}) collectionPreparedPartFilter {
+	count := p.meta.Count()
+	if candidates == nil {
+		return collectionUnfilteredPart(count, stale)
+	}
+	if len(candidates) == 0 {
+		return collectionPreparedPartFilter{mode: collectionFilterEmpty}
+	}
+	var allowed []uint64
+	if len(candidates) < count/2 {
+		for id := range candidates {
+			if key, _, ok := p.meta.Lookup([]byte(id)); ok && !collectionKeyStale(stale, key) {
+				allowed = append(allowed, key)
+			}
+		}
+		slices.Sort(allowed)
+	} else {
+		for slot := range count {
+			key := uint64(slot) + 1
+			if !collectionKeyStale(stale, key) {
+				id, ok := p.meta.IDBytes(key)
+				if !ok {
+					return collectionPreparedPartFilter{corrupt: true}
+				}
+				if _, found := candidates[Identifier(collectionMappedString(id))]; found {
+					allowed = append(allowed, key)
+				}
+			}
+		}
+	}
+	switch {
+	case len(allowed) == 0:
+		return collectionPreparedPartFilter{mode: collectionFilterEmpty}
+	case len(allowed) == count:
+		return collectionPreparedPartFilter{mode: collectionFilterAll}
+	case len(allowed) > count/2:
+		return collectionPreparedPartFilter{mode: collectionFilterExcluded, keys: collectionComplementKeys(count, allowed)}
+	default:
+		return collectionPreparedPartFilter{mode: collectionFilterAllowed, keys: allowed}
+	}
+}
+
+func collectionUnfilteredPart(count int, stale *roaring.Bitmap) collectionPreparedPartFilter {
+	if stale == nil {
+		return collectionPreparedPartFilter{mode: collectionFilterAll}
+	}
+	live := count - int(stale.GetCardinality())
+	if live == 0 {
+		return collectionPreparedPartFilter{mode: collectionFilterEmpty}
+	}
+	if live > count/2 {
+		keys := make([]uint64, 0, count-live)
+		iter := stale.Iterator()
+		for iter.HasNext() {
+			keys = append(keys, uint64(iter.Next()))
+		}
+		return collectionPreparedPartFilter{mode: collectionFilterExcluded, keys: keys}
+	}
+	keys := make([]uint64, 0, live)
+	for slot := range count {
+		if key := uint64(slot) + 1; !collectionKeyStale(stale, key) {
+			keys = append(keys, key)
+		}
+	}
+	return collectionPreparedPartFilter{mode: collectionFilterAllowed, keys: keys}
+}
+
+func collectionComplementKeys(count int, keys []uint64) []uint64 {
+	other := make([]uint64, 0, count-len(keys))
+	next := uint64(1)
+	for _, key := range keys {
+		for ; next < key; next++ {
+			other = append(other, next)
+		}
+		next++
+	}
+	for ; next <= uint64(count); next++ {
+		other = append(other, next)
+	}
+	return other
+}
+
+func (p *collectionPart) searchPrepared(query []float32, k int, plan collectionPreparedPartFilter) ([]VectorHit, error) {
+	if plan.corrupt {
+		return nil, fmt.Errorf("%w: %s", ErrCollectionCorrupt, collectionPartMetadataError)
+	}
+	count := p.meta.Count()
+	var allowed, excluded []uint64
+	switch plan.mode {
+	case collectionFilterEmpty:
+		return nil, nil
+	case collectionFilterAllowed:
+		allowed, count = plan.keys, len(plan.keys)
+	case collectionFilterExcluded:
+		excluded, count = plan.keys, count-len(plan.keys)
+	}
+	k = min(k, count)
+	if p.handle != nil {
+		return p.searchNative(query, k, count, allowed, excluded)
+	}
+	return p.searchFlat(query, k, allowed, excluded)
+}
+
+func (p *collectionPart) searchFlat(query []float32, k int, allowed, excluded []uint64) ([]VectorHit, error) {
 	hits := make(flatVectorHitHeap, 0, k)
 	buf := make([]float32, p.spec.Dims)
 	score := func(key uint64) error {
-		if collectionKeyStale(stale, key) {
-			return nil
-		}
 		id, ok := p.meta.IDBytes(key)
 		if !ok {
 			return fmt.Errorf("%w: invalid flat part ID", ErrCollectionCorrupt)
-		}
-		if _, found := candidates[Identifier(id)]; candidates != nil && !found {
-			return nil
 		}
 		if err := p.readVector(key, buf); err != nil {
 			return err
@@ -233,80 +355,56 @@ func (p *collectionPart) searchFlat(query []float32, k int, stale *roaring.Bitma
 		hits.add(VectorHit{ID: Identifier(collectionMappedString(id)), Score: vectorScore(p.spec.Similarity, query, buf)}, k)
 		return nil
 	}
-	if candidates != nil && len(candidates) < p.meta.Count()/2 {
-		for id := range candidates {
-			if key, _, ok := p.meta.Lookup([]byte(id)); ok {
-				if err := score(key); err != nil {
-					return nil, err
-				}
+	if allowed != nil {
+		for _, key := range allowed {
+			if err := score(key); err != nil {
+				return nil, err
 			}
 		}
 	} else {
 		for slot := range p.meta.Count() {
-			if err := score(uint64(slot) + 1); err != nil {
+			key := uint64(slot) + 1
+			if len(excluded) > 0 && key == excluded[0] {
+				excluded = excluded[1:]
+				continue
+			}
+			if err := score(key); err != nil {
 				return nil, err
 			}
 		}
 	}
-	for pos := range hits {
-		hits[pos].ID = Identifier(strings.Clone(string(hits[pos].ID)))
-	}
-	return hits, nil
+	return cloneCollectionHitIDs(hits), nil
 }
 
-func (p *collectionPart) searchNative(query []float32, k int, stale *roaring.Bitmap,
-	candidates map[Identifier]struct{}) ([]VectorHit, error) {
-	allowed, excluded := p.nativeKeys(stale, candidates)
-	if allowed != nil {
-		k = min(k, len(allowed))
+func (p *collectionPart) searchNative(query []float32, k, count int, allowed, excluded []uint64) ([]VectorHit, error) {
+	for request := k + min(1, count-k); ; request += min(request, count-request) {
+		keys, distances, err := searchUSearchWithKeys(p.api, p.handle, query, request, allowed, excluded)
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) < request || request == count || distances[k-1] != distances[request-1] {
+			return p.nativeTopHits(keys, distances, k)
+		}
 	}
-	if k == 0 {
-		return []VectorHit{}, nil
-	}
-	keys, distances, err := searchUSearchWithKeys(p.api, p.handle, query, k, allowed, excluded)
-	if err != nil {
-		return nil, err
-	}
-	hits := make([]VectorHit, len(keys))
+}
+
+func (p *collectionPart) nativeTopHits(keys []uint64, distances []float32, k int) ([]VectorHit, error) {
+	hits := make(flatVectorHitHeap, 0, min(len(keys), k))
 	for pos, key := range keys {
 		id, ok := p.meta.IDBytes(key)
 		if !ok {
 			return nil, fmt.Errorf("%w: invalid native part key %d", ErrCollectionCorrupt, key)
 		}
-		hits[pos] = VectorHit{ID: Identifier(id), Score: usearchScore(p.spec.Similarity, float64(distances[pos]))}
+		hits.add(VectorHit{ID: Identifier(collectionMappedString(id)), Score: usearchScore(p.spec.Similarity, float64(distances[pos]))}, k)
 	}
-	return hits, nil
+	return cloneCollectionHitIDs(hits), nil
 }
 
-func (p *collectionPart) nativeKeys(stale *roaring.Bitmap, candidates map[Identifier]struct{}) (allowed, excluded []uint64) {
-	if candidates != nil {
-		allowed = make([]uint64, 0, min(len(candidates), p.meta.Count()))
-		for id := range candidates {
-			if key, _, ok := p.meta.Lookup([]byte(id)); ok && !collectionKeyStale(stale, key) {
-				allowed = append(allowed, key)
-			}
-		}
-		slices.Sort(allowed)
-		return allowed, nil
+func cloneCollectionHitIDs(hits flatVectorHitHeap) []VectorHit {
+	for pos := range hits {
+		hits[pos].ID = Identifier(strings.Clone(string(hits[pos].ID)))
 	}
-	if stale == nil {
-		return nil, nil
-	}
-	if stale.GetCardinality() < uint64(p.meta.Count())/2 {
-		excluded = make([]uint64, 0, stale.GetCardinality())
-		iter := stale.Iterator()
-		for iter.HasNext() {
-			excluded = append(excluded, uint64(iter.Next()))
-		}
-		return nil, excluded
-	}
-	allowed = make([]uint64, 0, p.meta.Count()-int(stale.GetCardinality()))
-	for slot := range p.meta.Count() {
-		if key := uint64(slot) + 1; !collectionKeyStale(stale, key) {
-			allowed = append(allowed, key)
-		}
-	}
-	return allowed, nil
+	return hits
 }
 
 func buildCollectionPart(config CollectionConfig, space collectionSpace, staging string, partID uint64,
@@ -327,7 +425,7 @@ func buildCollectionPart(config CollectionConfig, space collectionSpace, staging
 	if err != nil {
 		return ref, "", "", err
 	}
-	if space.Storage == vectorBackendFlatName || len(records) < space.Spec.FlatThreshold {
+	if collectionPartFormat(space, len(records)) == vectorBackendFlatName {
 		ref.Format = vectorBackendFlatName
 		ref.VecSize, err = writeCollectionFlat(vecPath, space.Spec, records)
 	} else {
@@ -342,6 +440,13 @@ func buildCollectionPart(config CollectionConfig, space collectionSpace, staging
 		ref.VecSize, err = writeCollectionNative(config, space, vecPath, records)
 	}
 	return ref, vecPath, metaPath, err
+}
+
+func collectionPartFormat(space collectionSpace, count int) string {
+	if space.Storage == vectorBackendFlatName || count < space.Spec.FlatThreshold {
+		return vectorBackendFlatName
+	}
+	return vectorBackendUSearchName
 }
 
 func writeCollectionFlat(path string, spec VectorSpaceSpec, records []VectorRecord) (int64, error) {
@@ -369,31 +474,186 @@ func writeCollectionFlat(path string, spec VectorSpaceSpec, records []VectorReco
 }
 
 func writeCollectionNative(config CollectionConfig, space collectionSpace, path string, records []VectorRecord) (int64, error) {
+	if err := saveCollectionNative(config, space, path, records); err != nil {
+		return 0, err
+	}
+	return syncCollectionFile(path)
+}
+
+func saveCollectionNative(config CollectionConfig, space collectionSpace, path string, records []VectorRecord) error {
 	api, err := loadUSearchAPI(config.LibraryPath)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	options := config.USearchOptions
 	handle := api.create(uintptr(space.Spec.Dims), usearchMetric(space.Spec.Similarity), usearchQuantization(space.Quantization),
 		uintptr(options.Connectivity), uintptr(options.ExpansionAdd), uintptr(options.ExpansionSearch))
 	if handle == nil {
-		return 0, errors.New("create native collection part failed")
+		return errors.New("create native collection part failed")
 	}
 	defer api.destroy(handle)
-	if err := usearchNativeStatus(api, handle, api.reserve(handle, len(records)), "reserve"); err != nil {
-		return 0, err
+	if err := usearchNativeStatus(api, handle, api.reserve(handle, len(records)), collectionNativeReserveAction); err != nil {
+		return err
 	}
 	adder := newUSearchBatchAdder(api, handle, space.Spec.Dims)
 	for slot, record := range records {
 		if err := adder.Add(uint64(slot)+1, record.Vector); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if err := adder.Flush(); err != nil {
-		return 0, err
+		return err
 	}
-	if err := usearchNativeStatus(api, handle, api.save(handle, path), "save"); err != nil {
-		return 0, err
+	return usearchNativeStatus(api, handle, api.save(handle, path), collectionNativeSaveAction)
+}
+
+func (b *collectionPartBuilder) updateCollectionNativePart(ref collectionPartRef, meta *collectionPartMeta,
+	stale *roaring.Bitmap, additions []VectorRecord) (bool, error) {
+	live := collectionPartLiveCount(ref, stale)
+	finalCount := live + len(additions)
+	if ref.Format != vectorBackendUSearchName || collectionPartFormat(b.space, finalCount) != vectorBackendUSearchName ||
+		live < collectionIncrementalMinBase || int(ref.Count)-live > int(ref.Count)/5 || uint64(finalCount) > math.MaxUint32 {
+		return false, nil
 	}
-	return syncCollectionFile(path)
+	source := collectionPartVecPath(b.dir, ref.ID)
+	matches, err := b.nativePartMatchesOptions(source, ref, finalCount)
+	if err != nil || !matches {
+		return false, err
+	}
+	if b.next == math.MaxUint64 {
+		return false, errCollectionIDOverflow
+	}
+	target, metaPath := collectionPartVecPath(b.staging, b.next), collectionPartMetaPath(b.staging, b.next)
+	entries, err := b.saveNativePartUpdate(source, target, meta, stale, additions, finalCount)
+	if err != nil {
+		return false, err
+	}
+	newRef := collectionPartRef{ID: b.next, Format: ref.Format, Count: uint32(finalCount)}
+	newRef.VecSize, err = syncCollectionFile(target)
+	if err != nil {
+		return false, err
+	}
+	newRef.MetaSize, err = writeCollectionPartMeta(metaPath, entries)
+	if err != nil {
+		return false, err
+	}
+	return true, b.publishPart(newRef, target, metaPath)
+}
+
+func (b *collectionPartBuilder) nativePartMatchesOptions(path string, ref collectionPartRef, finalCount int) (bool, error) {
+	mm, file, err := mapCollectionPartFile(path, ref.VecSize, 1)
+	if err != nil {
+		return false, err
+	}
+	options := b.config.USearchOptions
+	options.Quantization = b.space.Quantization
+	matches := usearchPayloadMatchesOptions(mm, b.space.Spec.Dims, b.space.Spec.Similarity, options)
+	if matches {
+		present, deleted, ok := usearchPayloadDeadSlots(mm)
+		total := present + deleted
+		matches = ok && present == uint64(ref.Count) &&
+			(uint64(finalCount) >= total || total-uint64(finalCount) <= total/5)
+	}
+	return matches, errors.Join(mm.Unmap(), file.Close())
+}
+
+func (b *collectionPartBuilder) saveNativePartUpdate(source, target string, meta *collectionPartMeta,
+	stale *roaring.Bitmap, additions []VectorRecord, finalCount int) ([]collectionMetaEntry, error) {
+	api, err := loadUSearchAPI(b.config.LibraryPath)
+	if err != nil {
+		return nil, err
+	}
+	handle := api.open(source)
+	if handle == nil {
+		return nil, fmt.Errorf("%w: open mutable native collection part failed", ErrCollectionCorrupt)
+	}
+	defer api.destroy(handle)
+	dims := b.space.Spec.Dims
+	if api.dimensions(handle) != dims || api.size(handle) != meta.Count() {
+		return nil, fmt.Errorf("%w: %s", ErrCollectionCorrupt, collectionNativePartSizeError)
+	}
+	slots, err := prepareCollectionNativeSlots(api, handle, meta, stale, finalCount, dims)
+	if err != nil {
+		return nil, err
+	}
+	if err := slots.insert(api, handle, dims, additions); err != nil {
+		return nil, err
+	}
+	return slots.entries, usearchNativeStatus(api, handle, api.save(handle, target), collectionNativeSaveAction)
+}
+
+type collectionNativeSlots struct {
+	entries  []collectionMetaEntry
+	holes    []uint64
+	overflow []VectorRecord
+	nextKey  uint64
+}
+
+func prepareCollectionNativeSlots(api usearchNativeAPI, handle unsafe.Pointer, meta *collectionPartMeta,
+	stale *roaring.Bitmap, finalCount, dims int) (collectionNativeSlots, error) {
+	slots := collectionNativeSlots{entries: make([]collectionMetaEntry, finalCount), nextKey: uint64(meta.Count()) + 1}
+	var remove []uint64
+	for slot := range meta.Count() {
+		key := uint64(slot) + 1
+		if collectionKeyStale(stale, key) {
+			remove = append(remove, key)
+			if slot < finalCount {
+				slots.holes = append(slots.holes, key)
+			}
+			continue
+		}
+		entry, err := collectionMetaEntryAt(meta, key)
+		if err != nil {
+			return slots, err
+		}
+		if slot < finalCount {
+			slots.entries[slot] = entry
+			continue
+		}
+		vector := make([]float32, dims)
+		if err := usearchNativeStatus(api, handle, api.get(handle, key, vector), collectionGetVectorAction); err != nil {
+			return slots, err
+		}
+		slots.overflow = append(slots.overflow, VectorRecord{ID: entry.ID, Revision: entry.Revision, Vector: vector})
+		remove = append(remove, key)
+	}
+	if len(remove) != 0 {
+		if err := usearchNativeStatus(api, handle, api.removeBatch(handle, remove), "remove collection batch"); err != nil {
+			return slots, err
+		}
+		return slots, usearchNativeStatus(api, handle, api.compact(handle), usearchCompactAction)
+	}
+	return slots, nil
+}
+
+func collectionMetaEntryAt(meta *collectionPartMeta, key uint64) (collectionMetaEntry, error) {
+	id, idOK := meta.IDBytes(key)
+	revision, revOK := meta.RevBytes(key)
+	if !idOK || !revOK {
+		return collectionMetaEntry{}, fmt.Errorf("%w: %s", ErrCollectionCorrupt, collectionPartMetadataError)
+	}
+	return collectionMetaEntry{ID: Identifier(collectionMappedString(id)), Revision: collectionMappedString(revision)}, nil
+}
+
+func (s *collectionNativeSlots) insert(api usearchNativeAPI, handle unsafe.Pointer, dims int, additions []VectorRecord) error {
+	if err := usearchNativeStatus(api, handle, api.reserve(handle, len(s.entries)), collectionNativeReserveAction); err != nil {
+		return err
+	}
+	adder := newUSearchBatchAdder(api, handle, dims)
+	for _, records := range [...][]VectorRecord{s.overflow, additions} {
+		for _, record := range records {
+			var key uint64
+			if len(s.holes) != 0 {
+				key, s.holes = s.holes[0], s.holes[1:]
+			} else {
+				key = s.nextKey
+				s.nextKey++
+			}
+			if err := adder.Add(key, record.Vector); err != nil {
+				return err
+			}
+			s.entries[key-1] = collectionMetaEntry{ID: record.ID, Revision: record.Revision}
+		}
+	}
+	return adder.Flush()
 }

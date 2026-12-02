@@ -80,6 +80,9 @@ func (c *Collection) appendDelta(space collectionSpace, records []VectorRecord, 
 	} else if g.SyncedTextEpoch != textEpoch {
 		g.SyncedTextEpoch = 0
 	}
+	if err := c.writer.chill.SyncSnapshot(g.SyncedTextEpoch); err != nil {
+		return err
+	}
 	length, err := appendCollectionDelta(dir, g, encodeCollectionDelta(records, size))
 	if err != nil {
 		return err

@@ -337,6 +337,9 @@ func (c *Collection) consolidateSpace(text *Reader, space collectionSpace, recor
 	if err != nil || g.ID == 0 {
 		return err
 	}
+	if err := c.writer.chill.SyncSnapshot(g.SyncedTextEpoch); err != nil {
+		return err
+	}
 	if err := c.commitCollectionSpace(space.Spec.ID, func(current *collectionSpace) {
 		current.Generations = append(current.Generations, g)
 		current.NextPartID = nextPart
@@ -356,6 +359,19 @@ func (c *Collection) buildCollectionGeneration(text *Reader, space collectionSpa
 		return g, 0, err
 	}
 	defer func() { retErr = errors.Join(retErr, meta.Close()) }()
+	epoch := text.reader.Epoch()
+	if len(records) != 0 && space.Spec.SegmentMaxVectors > 0 {
+		var state collectionReconciliation
+		for _, record := range records {
+			delete(meta.delta, record.ID)
+		}
+		if err := state.reconcileDelta(ctx, text, meta.delta); err != nil {
+			return g, 0, err
+		}
+		incoming := collectionLiveDeltaRecords(meta, state)
+		incoming = append(incoming, records...)
+		return c.stageCollectionGeneration(dir, space, meta, state, incoming, epoch)
+	}
 	state, err := reconcileCollectionSpace(ctx, text, space, meta, records)
 	if err != nil {
 		return g, 0, err
@@ -363,7 +379,7 @@ func (c *Collection) buildCollectionGeneration(text *Reader, space collectionSpa
 	if len(records) == 0 && !collectionNeedsCompaction(space, state) {
 		return g, 0, nil
 	}
-	return c.stageCollectionGeneration(dir, space, meta, state, text.reader.Epoch())
+	return c.stageCollectionGeneration(dir, space, meta, state, nil, epoch)
 }
 
 func collectionNeedsCompaction(space collectionSpace, state collectionReconciliation) bool {
@@ -372,12 +388,22 @@ func collectionNeedsCompaction(space collectionSpace, state collectionReconcilia
 		return true
 	}
 	limit := space.Spec.SegmentMaxVectors
+	small, half := 0, max(1, limit/2)
 	for pos, part := range g.Parts {
-		if state.stale[pos] != nil || (limit > 0 && int(part.Count) > limit) {
+		if state.stale[pos] != nil {
 			return true
 		}
+		count := int(part.Count)
+		if limit > 0 {
+			if count > limit || part.Format != collectionPartFormat(space, count) {
+				return true
+			}
+			if count < half {
+				small++
+			}
+		}
 	}
-	return false
+	return small >= 2
 }
 
 type collectionPartBuilder struct {
@@ -390,7 +416,7 @@ type collectionPartBuilder struct {
 }
 
 func (c *Collection) stageCollectionGeneration(dir string, space collectionSpace, meta *collectionSpaceMeta,
-	state collectionReconciliation, textEpoch uint64) (g collectionGenerationState, next uint64, retErr error) {
+	state collectionReconciliation, incoming []VectorRecord, textEpoch uint64) (g collectionGenerationState, next uint64, retErr error) {
 	lastGen, lastPart, err := collectionDiskIDs(dir)
 	if err != nil {
 		return g, 0, err
@@ -406,31 +432,189 @@ func (c *Collection) stageCollectionGeneration(dir string, space collectionSpace
 	defer func() { retErr = errors.Join(retErr, os.RemoveAll(staging)) }() // #nosec G703
 	b := collectionPartBuilder{config: c.config, space: space, dir: dir, staging: staging,
 		next: max(space.NextPartID, lastPart+1), parts: []collectionPartRef{}}
-	if err := b.merge(meta, state); err != nil {
+	var shadowed []VectorRecord
+	if len(incoming) != 0 {
+		textEpoch, shadowed, err = b.mergeStream(meta, state, incoming, textEpoch)
+	} else {
+		err = b.compact(meta, state)
+	}
+	if err != nil {
 		return g, 0, err
 	}
 	slices.SortFunc(b.parts, func(left, right collectionPartRef) int { return cmp.Compare(left.ID, right.ID) })
 	g = collectionGenerationState{ID: lastGen + 1, Parts: b.parts, SyncedTextEpoch: textEpoch}
+	if err := writeCollectionDeltaShadows(dir, &g, shadowed); err != nil {
+		return g, 0, err
+	}
 	return g, b.next, nil
 }
 
-func (b *collectionPartBuilder) merge(meta *collectionSpaceMeta, state collectionReconciliation) error {
+func (b *collectionPartBuilder) mergeStream(meta *collectionSpaceMeta, state collectionReconciliation,
+	incoming []VectorRecord, textEpoch uint64) (uint64, []VectorRecord, error) {
+	active := b.space.active()
+	kept := len(active.Parts)
+	tailLive := 0
+	if kept > 0 && int(active.Parts[kept-1].Count) < b.space.Spec.SegmentMaxVectors {
+		tail, tailMeta := active.Parts[kept-1], meta.parts[kept-1]
+		stale := collectionStreamTailStale(tailMeta, meta, state, incoming)
+		live := collectionPartLiveCount(tail, stale)
+		if live+len(incoming) <= b.space.Spec.SegmentMaxVectors {
+			kept--
+			tailLive = live
+			b.parts = append(b.parts, active.Parts[:kept]...)
+			if err := b.rewritePart(tail, tailMeta, stale, incoming); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	if kept == len(active.Parts) {
+		b.parts = append(b.parts, active.Parts...)
+		if err := b.packRecords(incoming); err != nil {
+			return 0, nil, err
+		}
+	}
+	keptMeta := meta.parts[:kept]
+	shadowed := collectionDeltaShadows(keptMeta, meta, state)
+	if len(shadowed) != 0 || (active.SyncedTextEpoch != textEpoch && (kept != 0 || tailLive != 0)) {
+		return 0, shadowed, nil
+	}
+	for _, record := range incoming {
+		if collectionPartsContain(keptMeta, record.ID) {
+			return 0, nil, nil
+		}
+	}
+	return textEpoch, nil, nil
+}
+
+func collectionStreamTailStale(tail *collectionPartMeta, meta *collectionSpaceMeta, state collectionReconciliation,
+	incoming []VectorRecord) *roaring.Bitmap {
+	var stale *roaring.Bitmap
+	mark := func(id Identifier) {
+		if key, _, found := tail.Lookup([]byte(id)); found {
+			if stale == nil {
+				stale = roaring.New()
+			}
+			stale.Add(uint32(key))
+		}
+	}
+	for _, record := range incoming {
+		mark(record.ID)
+	}
+	for id := range meta.delta {
+		if _, live := state.deltaLive[id]; !live {
+			mark(id)
+		}
+	}
+	return stale
+}
+
+func collectionPartsContain(parts []*collectionPartMeta, id Identifier) bool {
+	key := []byte(id)
+	for _, part := range parts {
+		if _, _, found := part.Lookup(key); found {
+			return true
+		}
+	}
+	return false
+}
+
+func collectionDeltaShadows(kept []*collectionPartMeta, meta *collectionSpaceMeta, state collectionReconciliation) []VectorRecord {
+	var shadowed []VectorRecord
+	for id, record := range meta.delta {
+		if _, live := state.deltaLive[id]; !live && collectionPartsContain(kept, id) {
+			shadowed = append(shadowed, record)
+		}
+	}
+	return shadowed
+}
+
+func writeCollectionDeltaShadows(dir string, g *collectionGenerationState, records []VectorRecord) error {
+	for len(records) != 0 {
+		size, count := int64(4), 0
+		for count < len(records) {
+			rowSize := collectionDeltaPayloadSize(records[count:count+1]) - 4
+			if size+rowSize > maxVectorBlobSize {
+				break
+			}
+			size += rowSize
+			count++
+		}
+		length, err := appendCollectionDelta(dir, *g, encodeCollectionDelta(records[:count], size))
+		if err != nil {
+			return err
+		}
+		g.DeltaLength = length
+		g.DeltaRecords += count
+		records = records[count:]
+	}
+	return nil
+}
+
+func (b *collectionPartBuilder) compact(meta *collectionSpaceMeta, state collectionReconciliation) error {
 	limit := b.space.Spec.SegmentMaxVectors
-	for pos, ref := range b.space.active().Parts {
+	refs := b.space.active().Parts
+	delta := collectionLiveDeltaRecords(meta, state)
+	if limit == 0 && len(refs) == 1 {
+		return b.rewritePart(refs[0], meta.parts[0], state.stale[0], delta)
+	}
+	var fragments []int
+	for pos, ref := range refs {
 		stale := state.stale[pos]
-		if limit > 0 && int(ref.Count) == limit && stale == nil {
-			b.parts = append(b.parts, ref)
+		live := collectionPartLiveCount(ref, stale)
+		if live == 0 {
 			continue
 		}
-		if stale != nil && stale.GetCardinality() == uint64(ref.Count) {
+		if live < max(1, limit/2) || live > limit {
+			fragments = append(fragments, pos)
 			continue
 		}
-		if err := b.copyPart(ref, meta.parts[pos], stale); err != nil {
+		if err := b.rewritePart(ref, meta.parts[pos], stale, nil); err != nil {
 			return err
 		}
 	}
+	for _, pos := range fragments {
+		if err := b.copyPart(refs[pos], meta.parts[pos], state.stale[pos]); err != nil {
+			return err
+		}
+	}
+	return b.packRecords(delta)
+}
+
+func collectionLiveDeltaRecords(meta *collectionSpaceMeta, state collectionReconciliation) []VectorRecord {
+	records := make([]VectorRecord, 0, len(state.deltaLive))
 	for _, id := range sortedMapKeys(state.deltaLive) {
-		if err := b.add(VectorRecord{ID: id, Revision: meta.delta[id].Revision, Vector: state.deltaLive[id]}); err != nil {
+		records = append(records, meta.delta[id])
+	}
+	return records
+}
+
+func collectionPartLiveCount(ref collectionPartRef, stale *roaring.Bitmap) int {
+	if stale == nil {
+		return int(ref.Count)
+	}
+	return int(ref.Count) - int(stale.GetCardinality())
+}
+
+func (b *collectionPartBuilder) rewritePart(ref collectionPartRef, meta *collectionPartMeta,
+	stale *roaring.Bitmap, additions []VectorRecord) error {
+	if stale == nil && len(additions) == 0 && ref.Format == collectionPartFormat(b.space, int(ref.Count)) {
+		b.parts = append(b.parts, ref)
+		return nil
+	}
+	if updated, err := b.updateCollectionNativePart(ref, meta, stale, additions); err != nil || updated {
+		return err
+	}
+	if collectionPartLiveCount(ref, stale) != 0 {
+		if err := b.copyPart(ref, meta, stale); err != nil {
+			return err
+		}
+	}
+	return b.packRecords(additions)
+}
+
+func (b *collectionPartBuilder) packRecords(records []VectorRecord) error {
+	for _, record := range records {
+		if err := b.add(record); err != nil {
 			return err
 		}
 	}
@@ -438,7 +622,7 @@ func (b *collectionPartBuilder) merge(meta *collectionSpaceMeta, state collectio
 }
 
 func (b *collectionPartBuilder) copyPart(ref collectionPartRef, meta *collectionPartMeta, stale *roaring.Bitmap) (retErr error) {
-	part, err := openCollectionPartVectors(b.config, b.space, ref)
+	part, err := openCollectionPartVectors(b.config, b.space, ref, true)
 	if err != nil {
 		return err
 	}
@@ -448,13 +632,15 @@ func (b *collectionPartBuilder) copyPart(ref collectionPartRef, meta *collection
 		if collectionKeyStale(stale, key) {
 			continue
 		}
-		id, _ := meta.IDBytes(key)
-		rev, _ := meta.RevBytes(key)
+		entry, err := collectionMetaEntryAt(meta, key)
+		if err != nil {
+			return err
+		}
 		vector := make([]float32, b.space.Spec.Dims)
 		if err := part.readVector(key, vector); err != nil {
 			return err
 		}
-		record := VectorRecord{ID: Identifier(collectionMappedString(id)), Revision: collectionMappedString(rev), Vector: vector}
+		record := VectorRecord{ID: entry.ID, Revision: entry.Revision, Vector: vector}
 		if err := b.add(record); err != nil {
 			return err
 		}
@@ -481,6 +667,15 @@ func (b *collectionPartBuilder) flush() error {
 	if err != nil {
 		return err
 	}
+	if err := b.publishPart(ref, vec, meta); err != nil {
+		return err
+	}
+	clear(b.records)
+	b.records = b.records[:0]
+	return nil
+}
+
+func (b *collectionPartBuilder) publishPart(ref collectionPartRef, vec, meta string) error {
 	if err := fsatomic.Publish(vec, collectionPartVecPath(b.dir, ref.ID)); err != nil {
 		return err
 	}
@@ -489,8 +684,6 @@ func (b *collectionPartBuilder) flush() error {
 	}
 	b.parts = append(b.parts, ref)
 	b.next++
-	clear(b.records)
-	b.records = b.records[:0]
 	return nil
 }
 

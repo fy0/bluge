@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"unsafe"
 
 	"github.com/RoaringBitmap/roaring/v2"
 )
 
-const collectionRevisionBatchSize = 64
+const (
+	collectionRevisionBatchSize = 64
+	collectionDeltaPointLimit   = 4096
+)
 
 type collectionSpaceMeta struct {
 	parts []*collectionPartMeta
@@ -73,26 +77,57 @@ func reconcileCollectionSpace(ctx context.Context, text *Reader, space collectio
 		return state, err
 	}
 	state.status = VectorSpaceStatus{Spec: space.Spec, Generation: space.active().ID, Documents: int(docs)}
-	for _, record := range updates {
-		delete(m.delta, record.ID)
+	if epoch := space.active().SyncedTextEpoch; epoch != 0 && epoch == text.reader.Epoch() {
+		m.applyUpdates(updates)
+		state.reconcileSynced(m)
+	} else if len(m.parts) == 0 && len(m.delta) <= collectionDeltaPointLimit {
+		for _, record := range updates {
+			delete(m.delta, record.ID)
+		}
+		if err := state.reconcileDelta(ctx, text, m.delta); err != nil {
+			return state, err
+		}
+		m.applyUpdates(updates)
+		for _, record := range updates {
+			state.addLiveDelta(record)
+		}
+		state.status.StaleVectors = len(m.delta) - len(state.deltaLive)
+	} else {
+		m.applyUpdates(updates)
+		if err := state.reconcileText(ctx, text, m); err != nil {
+			return state, err
+		}
 	}
-	if err := state.reconcileDelta(ctx, text, m.delta); err != nil {
-		return state, err
-	}
+	state.status.ValidVectors += len(state.deltaLive)
+	state.status.PendingVectors = state.status.Documents - state.status.ValidVectors
+	return state, collectionContextError(ctx)
+}
+
+func (m *collectionSpaceMeta) applyUpdates(updates []VectorRecord) {
 	if m.delta == nil && len(updates) != 0 {
 		m.delta = make(map[Identifier]VectorRecord, len(updates))
 	}
 	for _, record := range updates {
 		m.delta[record.ID] = record
-		state.addLiveDelta(record)
 	}
-	for pos := range m.parts {
-		if err := state.reconcilePart(ctx, text, m, pos); err != nil {
-			return state, err
+}
+
+func (state *collectionReconciliation) reconcileSynced(m *collectionSpaceMeta) {
+	for _, record := range m.delta {
+		state.addLiveDelta(record)
+		for pos := len(m.parts) - 1; pos >= 0; pos-- {
+			if key, _, found := m.parts[pos].Lookup([]byte(record.ID)); found {
+				state.markStale(pos, key)
+				break
+			}
 		}
 	}
-	state.status.PendingVectors = state.status.Documents - state.status.ValidVectors
-	return state, collectionContextError(ctx)
+	for pos, part := range m.parts {
+		state.status.ValidVectors += part.Count()
+		if stale := state.stale[pos]; stale != nil {
+			state.status.ValidVectors -= int(stale.GetCardinality())
+		}
+	}
 }
 
 func (s *collectionReconciliation) reconcileDelta(ctx context.Context, text *Reader, delta map[Identifier]VectorRecord) error {
@@ -114,9 +149,7 @@ func (s *collectionReconciliation) reconcileDeltaBatch(ctx context.Context, text
 	delta map[Identifier]VectorRecord, ids []string) error {
 	return visitCollectionRevisions(ctx, text, ids, func(pos int, rev []byte) bool {
 		record := delta[Identifier(ids[pos])]
-		if string(rev) != record.Revision {
-			s.status.StaleVectors++
-		} else {
+		if string(rev) == record.Revision {
 			s.addLiveDelta(record)
 		}
 		return true
@@ -124,7 +157,6 @@ func (s *collectionReconciliation) reconcileDeltaBatch(ctx context.Context, text
 }
 
 func (s *collectionReconciliation) addLiveDelta(record VectorRecord) {
-	s.status.ValidVectors++
 	if s.deltaLive == nil {
 		s.deltaLive = make(map[Identifier][]float32)
 	}
@@ -139,7 +171,7 @@ func (s *collectionReconciliation) markStale(part int, key uint64) {
 }
 
 func (m *collectionSpaceMeta) covered(part int, id []byte) bool {
-	if _, ok := m.delta[Identifier(id)]; ok {
+	if _, ok := m.delta[Identifier(collectionMappedString(id))]; ok {
 		return true
 	}
 	for pos := part + 1; pos < len(m.parts); pos++ {
@@ -150,40 +182,119 @@ func (m *collectionSpaceMeta) covered(part int, id []byte) bool {
 	return false
 }
 
-func (s *collectionReconciliation) reconcilePart(ctx context.Context, text *Reader, m *collectionSpaceMeta, part int) error {
-	meta := m.parts[part]
-	var ids [collectionRevisionBatchSize]string
-	var keys [collectionRevisionBatchSize]uint64
-	var revisions [collectionRevisionBatchSize][]byte
-	for start := 0; start < meta.Count(); start += collectionRevisionBatchSize {
+type collectionPartLive struct {
+	bits  []uint64
+	count int
+}
+
+func (s *collectionReconciliation) reconcileText(ctx context.Context, text *Reader, m *collectionSpaceMeta) error {
+	live := make([]collectionPartLive, len(m.parts))
+	for pos, part := range m.parts {
+		live[pos].bits = make([]uint64, (part.Count()-1)/64+1)
+	}
+	if err := s.scanCollectionRevisions(ctx, text, m, live); err != nil {
+		return err
+	}
+	s.status.StaleVectors = len(m.delta) - len(s.deltaLive)
+	for pos, part := range m.parts {
 		if err := collectionContextError(ctx); err != nil {
 			return err
 		}
-		count := 0
-		for slot := start; slot < min(start+collectionRevisionBatchSize, meta.Count()); slot++ {
-			key := uint64(slot) + 1
-			id, idOK := meta.IDBytes(key)
-			rev, revOK := meta.RevBytes(key)
-			if !idOK || !revOK {
-				return fmt.Errorf("%w: invalid part metadata row", ErrCollectionCorrupt)
+		s.status.ValidVectors += live[pos].count
+		if live[pos].count < part.Count() {
+			if err := s.reconcileStalePart(ctx, m, pos, live[pos].bits); err != nil {
+				return err
 			}
-			if m.covered(part, id) {
-				s.markStale(part, key)
-				continue
-			}
-			ids[count], keys[count], revisions[count] = collectionMappedString(id), key, rev
-			count++
 		}
-		if err := visitCollectionRevisions(ctx, text, ids[:count], func(pos int, rev []byte) bool {
-			if bytes.Equal(rev, revisions[pos]) {
-				s.status.ValidVectors++
-			} else {
-				s.status.StaleVectors++
-				s.markStale(part, keys[pos])
-			}
-			return true
-		}); err != nil {
+	}
+	return nil
+}
+
+func (s *collectionReconciliation) scanCollectionRevisions(ctx context.Context, text *Reader, m *collectionSpaceMeta,
+	live []collectionPartLive) (retErr error) {
+	iter, err := text.reader.PostingsIterator(nil, "", false, false, false)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, iter.Close()) }()
+	var idScratch, revScratch [64]byte
+	id, revision := idScratch[:0], revScratch[:0]
+	visit := func(name string, value []byte) bool {
+		switch name {
+		case _idField:
+			id = append(id[:0], value...)
+		case collectionRevisionField:
+			revision = append(revision[:0], value...)
+		}
+		return len(id) == 0 || len(revision) == 0
+	}
+	for {
+		if err := collectionContextError(ctx); err != nil {
 			return err
+		}
+		posting, err := iter.Next()
+		if err != nil || posting == nil {
+			return err
+		}
+		id, revision = id[:0], revision[:0]
+		if err := text.VisitStoredFields(posting.Number(), visit); err != nil {
+			return err
+		}
+		if len(id) == 0 || len(revision) == 0 {
+			return fmt.Errorf("%w: missing document ID or revision", ErrCollectionCorrupt)
+		}
+		s.markLiveRevision(m, live, id, revision)
+	}
+}
+
+func (s *collectionReconciliation) markLiveRevision(m *collectionSpaceMeta, live []collectionPartLive, id, revision []byte) {
+	if record, ok := m.delta[Identifier(collectionMappedString(id))]; ok {
+		if record.Revision == collectionMappedString(revision) {
+			s.addLiveDelta(record)
+		}
+		return
+	}
+	for pos := len(m.parts) - 1; pos >= 0; pos-- {
+		if key, rev, ok := m.parts[pos].Lookup(id); ok {
+			if bytes.Equal(rev, revision) {
+				slot := key - 1
+				mask := uint64(1) << (slot % 64)
+				if word := &live[pos].bits[slot/64]; *word&mask == 0 {
+					*word |= mask
+					live[pos].count++
+				}
+			}
+			return
+		}
+	}
+}
+
+func (s *collectionReconciliation) reconcileStalePart(ctx context.Context, m *collectionSpaceMeta, pos int, live []uint64) error {
+	part := m.parts[pos]
+	stale := roaring.New()
+	for word, set := range live {
+		missing := ^set
+		if remaining := part.Count() - word*64; remaining < 64 {
+			missing &= (uint64(1) << remaining) - 1
+		}
+		for ; missing != 0; missing &= missing - 1 {
+			stale.Add(uint32(word*64 + bits.TrailingZeros64(missing) + 1))
+		}
+	}
+	s.stale[pos] = stale
+	iter := stale.Iterator()
+	for iter.HasNext() {
+		if err := collectionContextError(ctx); err != nil {
+			return err
+		}
+		key := uint64(iter.Next())
+		id, idOK := part.IDBytes(key)
+		_, revOK := part.RevBytes(key)
+		if !idOK || !revOK {
+			return fmt.Errorf("%w: %s", ErrCollectionCorrupt, collectionPartMetadataError)
+		}
+		if !m.covered(pos, id) {
+			s.status.StaleVectors++
 		}
 	}
 	return nil

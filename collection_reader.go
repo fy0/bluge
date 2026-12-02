@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -377,31 +379,123 @@ func (v *collectionVectorView) Search(field string, query []float32, k int, filt
 
 func (v *collectionVectorView) SearchCandidates(field string, query []float32, k int,
 	candidates map[Identifier]struct{}) ([]VectorHit, error) {
-	if err := validateVectorQuery(query, k); err != nil {
+	if err := v.validateSearch(field, query, k); err != nil {
 		return nil, err
 	}
+	hits, err := v.searchParts(k, func(pos int, part *collectionPart) ([]VectorHit, error) {
+		plan := part.prepareFilter(v.stale[pos], candidates)
+		return part.searchPrepared(query, k, plan)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for id, vector := range v.deltaLive {
+		if _, ok := candidates[id]; candidates == nil || ok {
+			hits.add(VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, vector)}, k)
+		}
+	}
+	return sortCollectionHits(hits), nil
+}
+
+type collectionPreparedFilter struct {
+	parts        []collectionPreparedPartFilter
+	deltaIDs     []Identifier
+	deltaVectors [][]float32
+}
+
+func (v *collectionVectorView) prepareCandidateFilter(allowedIDs map[Identifier]struct{}) any {
+	plan := collectionPreparedFilter{parts: make([]collectionPreparedPartFilter, len(v.parts))}
+	if len(allowedIDs) == 0 {
+		return plan
+	}
+	for pos, part := range v.parts {
+		plan.parts[pos] = part.prepareFilter(v.stale[pos], allowedIDs)
+	}
+	for id, vector := range v.deltaLive {
+		if _, ok := allowedIDs[id]; ok {
+			plan.deltaIDs = append(plan.deltaIDs, id)
+			plan.deltaVectors = append(plan.deltaVectors, vector)
+		}
+	}
+	return plan
+}
+
+func (v *collectionVectorView) searchPreparedCandidates(field string, query []float32, k int, prepared any) ([]VectorHit, error) {
+	if err := v.validateSearch(field, query, k); err != nil {
+		return nil, err
+	}
+	plan := prepared.(collectionPreparedFilter)
+	hits, err := v.searchParts(k, func(pos int, part *collectionPart) ([]VectorHit, error) {
+		return part.searchPrepared(query, k, plan.parts[pos])
+	})
+	if err != nil {
+		return nil, err
+	}
+	for pos, id := range plan.deltaIDs {
+		hits.add(VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, plan.deltaVectors[pos])}, k)
+	}
+	return sortCollectionHits(hits), nil
+}
+
+func (v *collectionVectorView) validateSearch(field string, query []float32, k int) error {
+	if err := validateVectorQuery(query, k); err != nil {
+		return err
+	}
 	if field != v.spec.Field {
-		return nil, ErrVectorFieldNotFound
+		return ErrVectorFieldNotFound
 	}
 	if len(query) != v.spec.Dims {
-		return nil, ErrVectorInvalidDimension
+		return ErrVectorInvalidDimension
 	}
+	return nil
+}
+
+func (v *collectionVectorView) searchParts(k int,
+	searchPart func(int, *collectionPart) ([]VectorHit, error)) (flatVectorHitHeap, error) {
 	hits := make(flatVectorHitHeap, 0)
-	for pos, part := range v.parts {
-		matches, err := part.search(query, k, v.stale[pos], candidates)
-		if err != nil {
-			return nil, err
+	workers := min(len(v.parts), runtime.GOMAXPROCS(0))
+	if workers <= 1 {
+		for pos, part := range v.parts {
+			matches, err := searchPart(pos, part)
+			if err != nil {
+				return nil, err
+			}
+			for _, hit := range matches {
+				hits.add(hit, k)
+			}
+		}
+		return hits, nil
+	}
+	perPart := make([][]VectorHit, len(v.parts))
+	errs := make([]error, len(v.parts))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				pos := int(next.Add(1) - 1)
+				if pos >= len(v.parts) {
+					return
+				}
+				perPart[pos], errs[pos] = searchPart(pos, v.parts[pos])
+			}
+		}()
+	}
+	wg.Wait()
+	for pos, matches := range perPart {
+		if errs[pos] != nil {
+			return nil, errs[pos]
 		}
 		for _, hit := range matches {
 			hits.add(hit, k)
 		}
 	}
-	for id, vector := range v.deltaLive {
-		if _, ok := candidates[id]; candidates != nil && !ok {
-			continue
-		}
-		hits.add(VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, vector)}, k)
-	}
-	sort.Slice(hits, func(left, right int) bool { return betterFlatVectorHit(hits[left], hits[right]) })
 	return hits, nil
+}
+
+func sortCollectionHits(hits flatVectorHitHeap) []VectorHit {
+	sort.Slice(hits, func(left, right int) bool { return betterFlatVectorHit(hits[left], hits[right]) })
+	return hits
 }

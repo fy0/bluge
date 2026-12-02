@@ -241,11 +241,17 @@ func (r *Reader) vectorView(vector VectorIndex) *Reader {
 	return &Reader{config: r.config, reader: r.reader, vector: vector, borrowedSnapshot: true}
 }
 
+type vectorPreparedCandidateSearcher interface {
+	prepareCandidateFilter(allowedIDs map[Identifier]struct{}) any
+	searchPreparedCandidates(field string, query []float32, k int, prepared any) ([]VectorHit, error)
+}
+
 // A prepared filter borrows one reader snapshot; nil and empty candidate sets differ.
 type PreparedVectorFilter struct {
 	reader     *Reader
 	docs       []uint64
 	allowedIDs map[Identifier]struct{}
+	prepared   any
 	closed     atomic.Bool
 }
 
@@ -265,6 +271,13 @@ func (r *Reader) PrepareVectorFilter(ctx context.Context, filter Query) (*Prepar
 			return nil, err
 		}
 		return &PreparedVectorFilter{reader: r, docs: docs}, nil
+	}
+	if searcher, ok := r.vector.(vectorPreparedCandidateSearcher); ok {
+		allowed, err := r.vectorFilterIDs(ctx, filter)
+		if err != nil {
+			return nil, err
+		}
+		return &PreparedVectorFilter{reader: r, prepared: searcher.prepareCandidateFilter(allowed)}, nil
 	}
 	if _, ok := r.vector.(VectorCandidateSearcher); ok {
 		allowed, err := r.vectorFilterIDs(ctx, filter)
@@ -313,12 +326,17 @@ func (r *Reader) VectorSearchPrepared(ctx context.Context, field string, query [
 			return candidateSearcher.searchDocumentCandidates(field, query, k, prepared.docs)
 		}
 	}
+	if prepared.prepared != nil {
+		if searcher, ok := r.vector.(vectorPreparedCandidateSearcher); ok {
+			return searcher.searchPreparedCandidates(field, query, k, prepared.prepared)
+		}
+	}
 	if prepared.allowedIDs != nil {
 		if _, ok := r.vector.(VectorCandidateSearcher); ok {
 			return searchVectorCandidates(r.vector, field, query, k, prepared.allowedIDs)
 		}
 	}
-	if prepared.docs == nil && prepared.allowedIDs == nil {
+	if prepared.docs == nil && prepared.allowedIDs == nil && prepared.prepared == nil {
 		return r.vectorSearch(ctx, field, query, k, nil)
 	}
 	return nil, fmt.Errorf("%w: filter was prepared for a different vector backend",
