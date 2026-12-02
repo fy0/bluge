@@ -275,24 +275,28 @@ func (sb *SegmentBase) loadField(fieldID uint16, pos, end uint64) ([]uint64, err
 }
 
 func readFieldSections(reader *memUvarintReader) ([]uint64, error) {
-	const entrySize = 2 + 8
 	count, err := reader.ReadUvarint()
 	if err != nil || count > NumSections {
 		return nil, fmt.Errorf("invalid section count")
 	}
-	entries, err := reader.readBytes(count * entrySize)
-	if err != nil {
-		return nil, err
-	}
 	sections := make([]uint64, NumSections)
-	for len(entries) >= entrySize {
-		entry := entries[:entrySize]
-		sectionType := binary.BigEndian.Uint16(entry)
-		if sectionType >= NumSections {
+	for range count {
+		typeBytes, err := reader.readBytes(2)
+		if err != nil {
+			return nil, err
+		}
+		addrBytes, err := reader.readBytes(8)
+		if err != nil {
+			return nil, err
+		}
+		switch sectionType := binary.BigEndian.Uint16(typeBytes); sectionType {
+		case SectionInvertedTextIndex:
+			sections[SectionInvertedTextIndex] = binary.BigEndian.Uint64(addrBytes)
+		case SectionVectorIndex:
+			sections[SectionVectorIndex] = binary.BigEndian.Uint64(addrBytes)
+		default:
 			return nil, fmt.Errorf("invalid field section type %d", sectionType)
 		}
-		sections[sectionType] = binary.BigEndian.Uint64(entry[2:])
-		entries = entries[entrySize:]
 	}
 	return sections, nil
 }
