@@ -120,15 +120,15 @@ func checkIntChunks(t *testing.T, data []byte, chunks [][]byte) {
 		t.Fatalf("got %d chunks, want %d", len(decoder.chunkOffsets), len(chunks))
 	}
 	for i, chunk := range chunks {
+		if err := decoder.loadChunk(i); err != nil {
+			t.Fatalf("load chunk %d: %v", i, err)
+		}
 		if len(chunk) == 0 {
 			start, end := readChunkBoundary(i, decoder.chunkOffsets)
-			if start != end {
-				t.Fatalf("empty chunk %d has bytes", i)
+			if start != end || !decoder.isNil() {
+				t.Fatalf("empty chunk %d has bytes: start=%d end=%d isNil=%t", i, start, end, decoder.isNil())
 			}
 			continue
-		}
-		if err := decoder.loadChunk(i); err != nil {
-			t.Fatal(err)
 		}
 		if !bytes.Equal(decoder.curChunkBytes, chunk) {
 			t.Fatalf("chunk %d failed round trip", i)

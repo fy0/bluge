@@ -10,9 +10,11 @@ package bluge
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	segment "github.com/fy0/bluge/segment"
@@ -257,4 +259,171 @@ func (normEchoScorer) Score(_ int, norm float64) float64 {
 
 func (normEchoScorer) Explain(_ int, norm float64) *search.Explanation {
 	return search.NewExplanation(norm, "persisted norm")
+}
+
+func TestMixedTermPositionsAcrossChunksPhraseHighlightAndRemerge(t *testing.T) {
+	const (
+		withoutPosCount = 1100 // > 1024 so chunk 0 has empty location stream
+		withPosCount    = 50
+	)
+	dir := t.TempDir()
+	cfg := DefaultConfig(dir)
+
+	// Build a single merged segment whose chunk 0 has no term positions while
+	// chunk 1 has term positions, reproducing enabling SearchTermPositions mid-stream.
+	offline, err := OpenOfflineWriter(cfg, withoutPosCount, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range withoutPosCount {
+		doc := NewDocument(fmt.Sprintf("old-%04d", i)).
+			AddField(NewTextField("content", "alpha beta"))
+		if err := offline.Insert(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range withPosCount {
+		text := "alpha beta"
+		if i == 25 {
+			text = "alpha beta needle"
+		}
+		doc := NewDocument(fmt.Sprintf("new-%04d", i)).
+			AddField(NewTextField("content", text).SearchTermPositions())
+		if err := offline.Insert(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := offline.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	verify := func(t *testing.T, reader *Reader, wantPhrase, wantTotal int) {
+		t.Helper()
+		phraseReq := NewAllMatches(NewMatchPhraseQuery("alpha beta").SetField("content"))
+		phraseItr, err := reader.Search(context.Background(), phraseReq)
+		if err != nil {
+			t.Fatalf("MatchPhraseQuery failed: %v", err)
+		}
+		var phraseCount int
+		for {
+			match, err := phraseItr.Next()
+			if err != nil {
+				t.Fatalf("MatchPhraseQuery Next failed: %v", err)
+			}
+			if match == nil {
+				break
+			}
+			phraseCount++
+		}
+		if phraseCount != wantPhrase {
+			t.Fatalf("MatchPhraseQuery count = %d, want %d", phraseCount, wantPhrase)
+		}
+
+		// Force Advance across empty chunk 0 directly into chunk 1.
+		advQuery := NewBooleanQuery().
+			AddMust(NewTermQuery("needle").SetField("content")).
+			AddMust(NewMatchPhraseQuery("alpha beta").SetField("content"))
+		advItr, err := reader.Search(context.Background(), NewTopNSearch(5, advQuery).IncludeLocations())
+		if err != nil {
+			t.Fatalf("Advance MatchPhraseQuery failed: %v", err)
+		}
+		advMatch, err := advItr.Next()
+		if err != nil || advMatch == nil {
+			t.Fatalf("Advance MatchPhraseQuery match=%v err=%v", advMatch, err)
+		}
+
+		locReq := NewTopNSearch(wantTotal, NewMatchQuery("alpha").SetField("content")).IncludeLocations()
+		locItr, err := reader.Search(context.Background(), locReq)
+		if err != nil {
+			t.Fatalf("IncludeLocations query failed: %v", err)
+		}
+		var total, withLocs int
+		for {
+			match, err := locItr.Next()
+			if err != nil {
+				t.Fatalf("IncludeLocations Next failed: %v", err)
+			}
+			if match == nil {
+				break
+			}
+			total++
+			if len(match.Locations["content"]["alpha"]) > 0 {
+				withLocs++
+			}
+		}
+		if total != wantTotal || withLocs != wantPhrase {
+			t.Fatalf("IncludeLocations total=%d withLocs=%d, want %d/%d", total, withLocs, wantTotal, wantPhrase)
+		}
+	}
+
+	reader, err := OpenReader(cfg.WithValidateSegmentCRC(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reader.reader.Segments()); got != 1 {
+		_ = reader.Close()
+		t.Fatalf("expected 1 merged mixed-location segment, got %d", got)
+	}
+	func() {
+		defer func() { _ = reader.Close() }()
+		verify(t, reader, withPosCount, withoutPosCount+withPosCount)
+	}()
+
+	// Delete docs in both chunks and force a subsequent segment merge to exercise
+	// filtered iterators and inverted_merge reading the mixed-location segment.
+	var asyncMu sync.Mutex
+	var asyncErr error
+	mergeCfg := DefaultConfig(dir).WithValidateSegmentCRC(true)
+	mergeCfg.indexConfig.MergePlanOptions.MaxSegmentsPerTier = 1
+	mergeCfg.indexConfig.MergePlanOptions.SegmentsPerMergeTask = 2
+	mergeCfg.indexConfig.AsyncError = func(err error) {
+		asyncMu.Lock()
+		if asyncErr == nil {
+			asyncErr = err
+		}
+		asyncMu.Unlock()
+	}
+	writer, err := OpenWriter(mergeCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Delete(Identifier("old-0005")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Delete(Identifier("new-0005")); err != nil {
+		t.Fatal(err)
+	}
+	// Check filtered reader before merge completes as well.
+	preMergeReader, err := writer.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(t, preMergeReader, withPosCount-1, withoutPosCount-1+withPosCount-1)
+	if err := preMergeReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 3 {
+		doc := NewDocument(fmt.Sprintf("extra-%02d", i)).
+			AddField(NewTextField("content", "alpha beta").SearchTermPositions())
+		if err := writer.Insert(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if asyncErr != nil {
+		t.Fatalf("background merge of mixed-location segment failed: %v", asyncErr)
+	}
+
+	reader, err = OpenReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	if got := len(reader.reader.Segments()); got != 1 {
+		t.Fatalf("expected re-merged single segment, got %d", got)
+	}
+	verify(t, reader, withPosCount-1+3, withoutPosCount-1+withPosCount-1+3)
 }
