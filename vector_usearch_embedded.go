@@ -40,6 +40,9 @@ func (b *EmbeddedUSearchVectorBackend) Open(Config) (VectorIndex, error) {
 
 func (b *EmbeddedUSearchVectorBackend) BuildVectorPayload(field string,
 	records []segment.VectorRecord) (segment.VectorPayload, error) {
+	if len(records) == 0 {
+		return segment.VectorPayload{}, nil
+	}
 	options := b.options
 	api, err := loadUSearchAPI(b.libraryPath)
 	if err != nil {
@@ -84,17 +87,15 @@ func (b *EmbeddedUSearchVectorBackend) BuildVectorPayload(field string,
 
 func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	inputs []segment.VectorMergeInput) (segment.VectorPayload, error) {
-	options := b.options
-	api, err := loadUSearchAPI(b.libraryPath)
-	if err != nil {
-		return segment.VectorPayload{}, err
+	if len(inputs) == 0 {
+		return segment.VectorPayload{}, nil
 	}
-	first := inputs[0].Payload
-	dimensions := int(first.Dimensions)
-	similarity := VectorSimilarity(first.Similarity)
 	var live int
 	for _, input := range inputs {
 		for _, docID := range input.Payload.DocIDs {
+			if uint64(docID) >= uint64(len(input.NewDocNums)) {
+				return segment.VectorPayload{}, fmt.Errorf("embedded vector document %d out of bounds", docID)
+			}
 			if input.NewDocNums[docID] != math.MaxUint64 {
 				live++
 			}
@@ -103,6 +104,14 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	if live == 0 {
 		return segment.VectorPayload{}, nil
 	}
+	options := b.options
+	api, err := loadUSearchAPI(b.libraryPath)
+	if err != nil {
+		return segment.VectorPayload{}, err
+	}
+	first := inputs[0].Payload
+	dimensions := int(first.Dimensions)
+	similarity := VectorSimilarity(first.Similarity)
 	target := api.create(uintptr(dimensions), usearchMetric(similarity),
 		uintptr(options.Connectivity), uintptr(options.ExpansionAdd), uintptr(options.ExpansionSearch))
 	if target == nil {
@@ -374,7 +383,13 @@ func (e *embeddedUSearchVectorIndex) collectCandidates(segments []embeddedUSearc
 		}
 		similarity := VectorSimilarity(segment.payload.Similarity)
 		for i, key := range keys {
+			if key == 0 || key > uint64(len(segment.payload.DocIDs)) {
+				return nil, fmt.Errorf("embedded vector key %d out of bounds", key)
+			}
 			localDoc := segment.payload.DocIDs[key-1]
+			if uint64(localDoc) >= segment.documentCount {
+				return nil, fmt.Errorf("embedded vector document %d out of bounds", localDoc)
+			}
 			candidates = append(candidates, embeddedVectorCandidate{
 				globalDoc: segment.offset + uint64(localDoc),
 				score:     usearchScore(similarity, float64(distances[i])),

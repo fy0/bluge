@@ -231,7 +231,7 @@ func (r *Reader) Close() error {
 	if r.borrowedSnapshot {
 		return closeVectorIndex(r.vector)
 	}
-	return errors.Join(r.reader.Close(), closeVectorIndex(r.vector))
+	return errors.Join(closeVectorIndex(r.vector), r.reader.Close())
 }
 
 func (r *Reader) vectorView(vector VectorIndex) *Reader {

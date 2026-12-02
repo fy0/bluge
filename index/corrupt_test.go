@@ -179,3 +179,17 @@ type stubCountSegment struct {
 }
 
 func (s *stubCountSegment) Count() uint64 { return s.count }
+
+func TestBatchRejectsNilDocument(t *testing.T) {
+	writer, err := OpenWriter(InMemoryOnlyConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+
+	batch := NewBatch()
+	batch.Insert(nil)
+	if err := writer.Batch(batch); err == nil || !strings.Contains(err.Error(), "nil document") {
+		t.Fatalf("expected nil document error, got %v", err)
+	}
+}

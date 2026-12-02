@@ -20,6 +20,8 @@ import (
 	"sync"
 
 	"github.com/blevesearch/vellum"
+
+	blugeseg "github.com/fy0/bluge/segment"
 )
 
 type invertedIndexCache struct {
@@ -39,6 +41,10 @@ func (c *invertedIndexCache) Clear() {
 
 func (c *invertedIndexCache) loadOrCreate(fieldID uint16, mem []byte) (*vellum.FST, uint64, error) {
 	c.m.RLock()
+	if c.cache == nil {
+		c.m.RUnlock()
+		return nil, 0, blugeseg.ErrClosed
+	}
 	fst := c.cache[fieldID]
 	c.m.RUnlock()
 	if fst != nil {
@@ -46,6 +52,9 @@ func (c *invertedIndexCache) loadOrCreate(fieldID uint16, mem []byte) (*vellum.F
 	}
 	c.m.Lock()
 	defer c.m.Unlock()
+	if c.cache == nil {
+		return nil, 0, blugeseg.ErrClosed
+	}
 	if fst := c.cache[fieldID]; fst != nil {
 		return fst, 0, nil
 	}

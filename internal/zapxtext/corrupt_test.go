@@ -299,6 +299,20 @@ func TestMemoryVarintReaderBounds(t *testing.T) {
 	}
 }
 
+func TestVectorDocIDBoundsAndClosedCache(t *testing.T) {
+	if ids, err := readVectorDocIDs([]byte{1}, 1, 2); err != nil || len(ids) != 1 || ids[0] != 1 {
+		t.Fatalf("valid doc ID rejected: %v, %v", ids, err)
+	}
+	if _, err := readVectorDocIDs([]byte{2}, 1, 2); err == nil {
+		t.Fatal("accepted out-of-bounds vector document ID")
+	}
+	cache := newInvertedIndexCache()
+	cache.Clear()
+	if _, _, err := cache.loadOrCreate(0, []byte{1, 0}); !errors.Is(err, blugeseg.ErrClosed) {
+		t.Fatalf("expected ErrClosed after Clear, got %v", err)
+	}
+}
+
 func rawIntStream(data []byte) []byte {
 	stream := binary.AppendUvarint([]byte{1}, uint64(len(data)+1))
 	return append(append(stream, intChunkRaw), data...)

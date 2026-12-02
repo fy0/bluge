@@ -166,7 +166,7 @@ func (sb *SegmentBase) VectorPayload(field string) (blugeseg.VectorPayload, erro
 	if addr >= uint64(len(sb.mem)) {
 		return blugeseg.VectorPayload{}, fmt.Errorf("invalid vector offset")
 	}
-	return readVectorPayload(sb.mem[addr:])
+	return readVectorPayload(sb.mem[addr:], sb.numDocs)
 }
 
 type vectorPayloadReader struct {
@@ -197,7 +197,7 @@ func (r *vectorPayloadReader) readBytes() ([]byte, error) {
 	return data, nil
 }
 
-func readVectorPayload(data []byte) (blugeseg.VectorPayload, error) {
+func readVectorPayload(data []byte, numDocs uint64) (blugeseg.VectorPayload, error) {
 	r := vectorPayloadReader{data: data}
 	var header [3]uint64
 	for i := range header {
@@ -219,7 +219,7 @@ func readVectorPayload(data []byte) (blugeseg.VectorPayload, error) {
 		}
 		parts[i] = value
 	}
-	docIDs, err := readVectorDocIDs(parts[2], header[2])
+	docIDs, err := readVectorDocIDs(parts[2], header[2], numDocs)
 	if err != nil {
 		return blugeseg.VectorPayload{}, err
 	}
@@ -232,14 +232,14 @@ func readVectorPayload(data []byte) (blugeseg.VectorPayload, error) {
 	}, nil
 }
 
-func readVectorDocIDs(data []byte, count uint64) ([]uint32, error) {
+func readVectorDocIDs(data []byte, count, numDocs uint64) ([]uint32, error) {
 	if count > uint64(len(data)) {
 		return nil, fmt.Errorf("invalid vector document count")
 	}
 	docIDs := make([]uint32, count)
 	for i := range docIDs {
 		id, n := binary.Uvarint(data)
-		if n <= 0 || id > math.MaxUint32 {
+		if n <= 0 || id > math.MaxUint32 || id >= numDocs {
 			return nil, fmt.Errorf("invalid vector document mapping")
 		}
 		docIDs[i] = uint32(id)

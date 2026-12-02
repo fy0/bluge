@@ -341,19 +341,23 @@ func (s *Writer) Batch(batch *Batch) (err error) {
 	var numUpdates = len(batch.documents)
 	var numDeletes = len(batch.ids)
 
+	for i, doc := range batch.documents {
+		if doc == nil {
+			return fmt.Errorf("batch contains nil document at index %d", i)
+		}
+	}
+
 	var allDocsAnalyzed sync.WaitGroup
 
 	for _, doc := range batch.documents {
 		allDocsAnalyzed.Add(1)
 		doc := doc // capture variable
-		if doc != nil {
-			aw := func() {
-				doc.Analyze()
-				allDocsAnalyzed.Done()
-			}
-			// put the work on the queue
-			s.analysisChan <- aw
+		aw := func() {
+			doc.Analyze()
+			allDocsAnalyzed.Done()
 		}
+		// put the work on the queue
+		s.analysisChan <- aw
 	}
 
 	allDocsAnalyzed.Wait()

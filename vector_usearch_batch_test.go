@@ -11,6 +11,7 @@ package bluge
 import (
 	"cmp"
 	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -19,6 +20,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"unsafe"
+
+	"github.com/fy0/bluge/index"
+	segment "github.com/fy0/bluge/segment"
 )
 
 type fakeUSearchHandle struct {
@@ -312,6 +316,132 @@ func TestUSearchBatchAdderBoundsRowsPerCall(t *testing.T) {
 	}
 	if got := []int{len(api.addBatchKeys[0]), len(api.addBatchKeys[1])}; !reflect.DeepEqual(got, []int{usearchBatchMaxRows, 1}) {
 		t.Fatalf("unexpected batch row counts: %v", got)
+	}
+}
+
+type closeOrderDirectory struct {
+	index.Directory
+	onSegmentClose func()
+}
+
+func (d closeOrderDirectory) Load(kind string, id uint64) (*segment.Data, io.Closer, error) {
+	data, closer, err := d.Directory.Load(kind, id)
+	if err != nil || kind != index.ItemKindSegment {
+		return data, closer, err
+	}
+	return data, closeOrderCloser{closer: closer, onClose: d.onSegmentClose}, nil
+}
+
+type closeOrderCloser struct {
+	closer  io.Closer
+	onClose func()
+}
+
+func (c closeOrderCloser) Close() error {
+	c.onClose()
+	if c.closer != nil {
+		return c.closer.Close()
+	}
+	return nil
+}
+
+type closeOrderVectorIndex struct {
+	onClose func()
+}
+
+func (v closeOrderVectorIndex) Search(string, []float32, int, Query) ([]VectorHit, error) {
+	return nil, nil
+}
+
+func (v closeOrderVectorIndex) Close() error {
+	v.onClose()
+	return nil
+}
+
+func TestReaderCloseClosesVectorBeforeSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := OpenWriter(DefaultConfig(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Insert(NewDocument("doc-1").AddField(NewTextField("body", "alpha"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	cfg := DefaultConfig(dir)
+	cfg.indexConfig.DirectoryFunc = func() index.Directory {
+		return closeOrderDirectory{
+			Directory:      index.NewFileSystemDirectory(dir),
+			onSegmentClose: func() { order = append(order, "snapshot") },
+		}
+	}
+	reader, err := OpenReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.vector = closeOrderVectorIndex{onClose: func() { order = append(order, "vector") }}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(order, []string{"vector", "snapshot"}) {
+		t.Fatalf("unexpected close order: %v", order)
+	}
+}
+
+func TestEmbeddedVectorBoundsChecks(t *testing.T) {
+	backend := NewEmbeddedUSearchVectorBackend()
+	if payload, err := backend.BuildVectorPayload("vec", nil); err != nil || len(payload.DocIDs) != 0 {
+		t.Fatalf("empty build: payload=%+v err=%v", payload, err)
+	}
+	if payload, err := backend.MergeVectorPayload("vec", nil); err != nil || len(payload.DocIDs) != 0 {
+		t.Fatalf("empty merge: payload=%+v err=%v", payload, err)
+	}
+	_, err := backend.MergeVectorPayload("vec", []segment.VectorMergeInput{{
+		Payload: segment.VectorPayload{
+			Dimensions: 2,
+			Similarity: string(VectorCosine),
+			DocIDs:     []uint32{2},
+		},
+		NewDocNums: []uint64{0, 1},
+	}})
+	if err == nil {
+		t.Fatal("accepted out-of-bounds embedded vector docID during merge")
+	}
+
+	cases := []struct {
+		name     string
+		key      uint64
+		docIDs   []uint32
+		docCount uint64
+	}{
+		{name: "zero key", key: 0, docIDs: []uint32{0}, docCount: 1},
+		{name: "key out of bounds", key: 2, docIDs: []uint32{0}, docCount: 1},
+		{name: "docID out of bounds", key: 1, docIDs: []uint32{2}, docCount: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &fakeUSearchAPI{}
+			handle := api.create(2, usearchMetric(VectorCosine), 16, 128, 64)
+			(*fakeUSearchHandle)(handle).vectors[tc.key] = []float32{1, 0}
+			idx := &embeddedUSearchVectorIndex{
+				fields: map[string][]embeddedUSearchSegment{
+					"vec": {{
+						api:           api,
+						handle:        handle,
+						payload:       segment.VectorPayload{Dimensions: 2, Similarity: string(VectorCosine), DocIDs: tc.docIDs},
+						documentCount: tc.docCount,
+					}},
+				},
+			}
+			defer func() { _ = idx.Close() }()
+			if _, err := idx.Search("vec", []float32{1, 0}, 1, nil); err == nil {
+				t.Fatalf("accepted corrupt embedded vector case %q", tc.name)
+			}
+		})
 	}
 }
 
