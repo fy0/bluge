@@ -24,21 +24,24 @@ hits, _ := reader.SearchVectorRequest(ctx, "model-a-v1",
 ```
 
 The text index is stored under `text/`. The collection-level `collection.json`
-stores only the format version, corpus identity, and storage backend.
+stores only the format version, corpus identity, and default vector storage.
 Each vector space has a `spec.json` under
-`vectors/space-<id>/`, containing its specification and an ordered generation list.
+`vectors/space-<id>/`, containing its specification, effective backend and
+quantization, ordered generation list, and committed Delta length and record count.
 
-Each generation consists of two files. Generation numbers use 20 decimal digits:
+Generation numbers use 20 decimal digits:
 
 * `index-<generation>` contains the native HNSW or exact vector data.
 * `metadata-<generation>.json` contains the space specification, vector revisions,
   index file size, and native key mapping when applicable.
+* `delta-<generation>.log`, when present, stores batches of float32 vector updates
+  in CRC32-protected frames. A reader only reads its committed prefix.
 
-The index and metadata are written and synced before an atomic replacement of
-`spec.json`, the sole vector commit point. Readers select the newest generation
-listed in that file. JSON publication uses a temporary file, `Sync`, and atomic
-replacement. Opening a space checks the format version, corpus identity, strictly
-increasing generation list, and referenced file presence.
+`spec.json` is the sole vector commit point. New Base files and Delta appends are
+synced before it is atomically replaced. Readers pin the latest Base generation
+and the committed Delta length together. An append after a crash first truncates
+any uncommitted tail; it never modifies the committed prefix. Consolidation
+publishes a new generation without modifying the retired generation's Delta.
 
 Each document stores its revision in the internal `_collection_revision` field.
 The revision and text commit atomically in one text batch; callers cannot supply
@@ -53,25 +56,28 @@ excluded until the caller writes a vector with the new revision. Alternatively,
 pass one nonempty embedding input version per document:
 `collection.UpsertDocuments(documents, versions...)`. Keeping that version
 preserves vectors when only unrelated metadata changes; change it when embedding
-inputs change. `UpsertVectors` rejects stale revisions before publishing a
-generation. `PendingVectors` reports missing or stale embeddings; the application
-runs models and manages retry queues.
+inputs change. `UpsertVectors` rejects stale revisions and normally appends to
+the Delta. The first write or a write exceeding `DeltaMaxRecords` (default 4096)
+or `DeltaMaxBytes` (default 32 MiB) publishes a merged Base. `CompactVectors()`
+can merge earlier and remove stale vectors, optionally in named spaces only.
+`PendingVectors` reports missing or stale embeddings; the application runs
+models and manages retry queues.
 
 `collection.Reader("model-a-v1")` and
 `bluge.OpenCollectionReader(config, "model-a-v1")` load catalogs and pin generations
 only for the requested names. Omit names to select all registered spaces.
-When every stored vector matches the text snapshot, searches use the native
-unfiltered path unless a business filter is supplied. Revision exclusions still
+Searches merge Base hits and exact Delta hits. A Delta ID supersedes its Base
+entry even when the Delta revision is stale. Revision and Delta exclusions
 intersect with business filters, including prepared filters.
 
 Set `CollectionConfig.VectorStorage` to `"flat"` for a cgo-free exact-search
 backend. The default `"usearch"` mode loads the native library through
 `LibraryPath` or `BLUGE_USEARCH_LIBRARY_PATH` and requires `ABI_VERSION == 5`.
-Read-only readers map the generation file and open a zero-copy buffer view.
-New native indexes use `USearchOptions.Quantization` (`f32` by default, or
-`f16`, `bf16`, `i8`). The generation format remains version 3; the native
-header identifies the scalar kind when an existing index is opened.
-The current Collection disk format version is 3.
+Each `VectorSpaceSpec` can override `Storage` and, for USearch, `Quantization`
+(`f32`, `f16`, `bf16`, or `i8`). If omitted, native spaces inherit
+`USearchOptions.Quantization` at creation (`f32` by default). Nonempty native
+Base indexes are mapped as zero-copy buffer views. The Collection disk format
+is version 4; version 3 directories are not supported.
 
 ## Generation Maintenance
 
@@ -97,7 +103,7 @@ result, err = collection.Maintain(ctx, "model-a-v1")
 result, err = bluge.MaintainCollection(ctx, config)
 // UpsertVectors returning nil means committed. Cleanup errors are separate:
 maintenanceErr := collection.LastMaintenanceError()
-// Metadata and file-size verification (all spaces by default):
+// Metadata, file-size and committed Delta verification (all spaces by default):
 err = bluge.VerifyCollection(ctx, config, "model-a-v1")
 ```
 
@@ -106,17 +112,17 @@ referenced file presence before reclamation. A missing `spec.json` in a director
 containing generation files is corruption; maintenance preserves those files.
 Obsolete unpinned generations are
 removed from `spec.json` atomically, then their files are deleted. Abandoned
-`.pending-*` directories and uncommitted index/metadata files are reclaimed on
+`.pending-*` directories and uncommitted generation files are reclaimed on
 reopen or the next maintenance pass. Maintenance is idempotent and preserves
 unknown files.
 
 `VerifyCollection` checks retained generation metadata, corpus and space identity,
-native key mappings, and recorded index sizes. It reads JSON metadata and file
-stats; native index dimensions and row counts are checked when opening the index.
-`VectorStatus` and `PendingVectors` use document and generation revisions without loading
-vector payloads. Verification holds the coordinator while reading selected
-metadata, blocking publication and new reader creation; existing readers can
-keep querying.
+native key mappings, recorded index sizes, and the latest generation's committed
+Delta frames. Native index dimensions and row counts are checked when opening
+the Base index. `VectorStatus` and `PendingVectors` decode the committed Delta
+but do not load the Base vector payload. Verification holds the coordinator while
+reading selected metadata and Delta frames, blocking publication and new reader
+creation; existing readers can keep querying.
 
 An automatic maintenance error leaves an already published vector generation
 committed. `LastMaintenanceError` exposes it; an explicit `Maintain` returns the
@@ -155,15 +161,16 @@ worker lifetime including Flat validation, **not** a cold-start latency.
 Windows query timings use `QueryPerformanceCounter`, because the Go clock can
 round short queries to zero on this platform. Other platforms use Go's monotonic
 clock. Each query result records its clock explicitly.
-After timing, every current global-index key and float32 vector is also checked
-against the generated corpus. This prevents incorrect key mappings from being
-misinterpreted as ordinary ANN recall loss.
+After timing, every current vector is checked against the generated corpus,
+using the live Delta value or the native key and stored vector. This prevents
+incorrect key mappings from being misinterpreted as ordinary ANN recall loss.
 
 Sizes are logical bytes. In initial/final summaries, embedded native payload and encoded mapping/envelope
 bytes are subtracted from the shared segment container; its residual includes
-text, shared segment headers, and snapshots. Collection current/history native
-payloads, current/history JSON mappings, control files, and uncommitted files are
-separate. Disk peaks are sampled every 5 ms, include temporary files, and can miss
+text, shared segment headers, and snapshots. Collection vector sizes include Base
+and Delta files. The current Delta's uncommitted tail counts as temporary; an
+older pinned Delta file counts in full as history. JSON mappings and control
+files are counted separately. Disk peaks are sampled every 5 ms and can miss
 short-lived peaks. Resident vector memory and filesystem allocation granularity
 are outside these disk measurements. An additional Collection pin probe performs
 three vector-only publications while an independent lazy reader holds the earlier

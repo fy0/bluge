@@ -33,6 +33,9 @@ func TestCollectionNativeMetadataTracksLiveVectors(t *testing.T) {
 		if err := c.UpsertVectors(spec.ID, []VectorRecord{{ID: id, Revision: revisions[0].Revision, Vector: []float32{1, 0}}}); err != nil {
 			t.Fatal(err)
 		}
+		if err := c.CompactVectors(spec.ID); err != nil {
+			t.Fatal(err)
+		}
 		metadata, err := loadCollectionVectorMetadata(c.config, c.spaces[spec.ID])
 		if err != nil {
 			t.Fatal(err)
@@ -124,6 +127,9 @@ func TestCollectionNativeUpdateKeyIdentity(t *testing.T) {
 			delete(expected, deleted)
 		}
 		if err := c.UpsertVectors(spec.ID, records); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.CompactVectors(spec.ID); err != nil {
 			t.Fatal(err)
 		}
 		space := c.spaces[spec.ID]

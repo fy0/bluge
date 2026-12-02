@@ -336,13 +336,14 @@ embedding inputs change. `PendingVectors` lists missing or stale embeddings.
 Model execution, migration, traffic switching, and rollback stay with the
 application.
 
-A vector generation commits by atomically replacing `spec.json` after its
-`index-<gen>` and `metadata-<gen>.json` files have been synced. Maintenance
-reclaims obsolete generations while preserving those held by readers, including
-across processes. `VerifyCollection` checks metadata and file sizes. Document
-revisions are stored atomically with text; vector operations load revision
-snapshots lazily. The current Collection format is version 3 and the native
-adapter requires ABI 5. See the
+A Collection v4 vector space has a Base generation and an append-only Flat Delta.
+`spec.json` atomically commits new generations and the visible Delta prefix.
+`CompactVectors` merges the Delta and removes stale vectors. Maintenance reclaims
+obsolete generations while preserving those held by readers, including across
+processes. `VerifyCollection` checks metadata, file sizes, and committed Delta CRCs.
+Document revisions commit atomically with text; readers load vector snapshots
+lazily. Spaces can override the default backend and native quantization. The
+native adapter requires ABI 5. See the
 [Collection usage and storage guide](docs/separate-vector-storage-experiment.md).
 
 ### BM25 Scoring Modes

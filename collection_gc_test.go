@@ -55,6 +55,9 @@ func gcPublishValues(t *testing.T, c *Collection, specs []VectorSpaceSpec, revs 
 		if err := c.UpsertVectors(s.ID, []VectorRecord{{ID: revs[0].ID, Revision: revs[0].Revision, Vector: a}, {ID: revs[1].ID, Revision: revs[1].Revision, Vector: b}}); err != nil {
 			t.Fatal(err)
 		}
+		if err := c.CompactVectors(s.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -270,7 +273,8 @@ func TestCollectionMaintenanceRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexPath, metadataPath := collectionGenerationFiles(dir, 3)
-	for _, path := range []string{indexPath, metadataPath, filepath.Join(pending, "payload")} {
+	deltaPath := collectionDeltaPath(dir, 3)
+	for _, path := range []string{indexPath, metadataPath, deltaPath, filepath.Join(pending, "payload")} {
 		if err := os.WriteFile(path, []byte("unpublished"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -289,7 +293,7 @@ func TestCollectionMaintenanceRecovery(t *testing.T) {
 	}
 	defer reopened.Close()
 	gcGenerations(t, reopened, specs, 2)
-	for _, path := range []string{pending, indexPath, metadataPath} {
+	for _, path := range []string{pending, indexPath, metadataPath, deltaPath} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unreferenced payload remains: %s: %v", path, err)
 		}
@@ -589,6 +593,7 @@ func TestCollectionInterruptedProcess(t *testing.T) {
 	cfg := DefaultCollectionConfig(root)
 	cfg.VectorStorage = "flat"
 	if phase == "publish" {
+		cfg.DeltaMaxBytes = 1
 		c, err := OpenCollection(cfg)
 		if err != nil {
 			t.Fatal(err)

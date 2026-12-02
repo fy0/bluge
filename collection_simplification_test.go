@@ -227,6 +227,9 @@ func TestCollectionMinimalSpaceSpec(t *testing.T) {
 	if err != nil || len(spaces) != 1 || spaces[0] != spec {
 		t.Fatalf("normalized spec: %v, %v", spaces, err)
 	}
+	if space := r.spaces[spec.ID]; space.Storage != vectorBackendFlatName || space.Quantization != "" {
+		t.Fatalf("effective storage: %q, %q", space.Storage, space.Quantization)
+	}
 	hits, err := r.SearchVectorRequest(context.Background(), spec.ID, NewVectorSearchRequest("embedding", []float32{1, 0, 0}))
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("empty space: %v, %v", hits, err)

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -355,6 +356,9 @@ func storageBenchRun(t *testing.T, cfg storageBenchConfig) {
 					t.Fatal(err)
 				}
 			}
+			if err := collection.CompactVectors(); err != nil {
+				t.Fatal(err)
+			}
 			step := storageBenchStep{Phase: "pin-probe", Round: i + 1, TotalMS: float64(time.Since(start).Microseconds()) / 1000}
 			step.PeakBytes, step.PeakTemporary, step.Samples = monitor.stop()
 			step.Bytes = storageBenchDisk(t, cfg)
@@ -537,9 +541,11 @@ func storageBenchQueryWorker(t *testing.T, path string) {
 		// Validate persisted global-index key/value identity after timing. Recall
 		// alone can hide lost or misassigned vectors after native compaction.
 		var native *usearchVectorIndex
+		var delta map[Identifier][]float32
 		if collection != nil {
 			view := collection.views[field].vector.(*collectionVectorView)
 			native, _ = view.raw.(*usearchVectorIndex)
+			delta = view.deltaLive
 		} else {
 			native, _ = reader.vector.(*usearchVectorIndex)
 		}
@@ -548,18 +554,22 @@ func storageBenchQueryWorker(t *testing.T, path string) {
 		}
 		if native != nil {
 			handle := native.indices[field]
-			if native.api.size(handle) != c.Documents {
+			if collection == nil && native.api.size(handle) != c.Documents {
 				t.Fatalf("native count=%d, expected %d", native.api.size(handle), c.Documents)
 			}
-			actual := make([]float32, c.Dimensions)
+			buffer := make([]float32, c.Dimensions)
 			for _, change := range changes {
-				key := native.manifest.IDs[string(change.ID)]
-				if key == 0 || native.api.get(handle, key, actual) != 0 {
-					t.Fatalf("native vector missing: %s", change.ID)
+				actual, covered := delta[change.ID]
+				if !covered {
+					key := native.manifest.IDs[string(change.ID)]
+					if key == 0 || native.api.get(handle, key, buffer) != 0 {
+						t.Fatalf("native vector missing: %s", change.ID)
+					}
+					actual = buffer
 				}
 				for d, value := range actual {
 					if value != change.Vector[d] {
-						t.Fatalf("native vector mismatch: %s dimension %d", change.ID, d)
+						t.Fatalf("global vector mismatch: %s dimension %d", change.ID, d)
 					}
 				}
 			}
@@ -603,8 +613,7 @@ func storageBenchDisk(t *testing.T, c storageBenchConfig) storageBenchBytes {
 	t.Helper()
 	root := filepath.Join(c.Root, "data")
 	var b storageBenchBytes
-	latest := make(map[string]uint64)
-	committed := make(map[string]bool)
+	catalogs := make(map[string]collectionSpace)
 	if c.Backend == "collection" {
 		for m := 0; m < c.Models; m++ {
 			dir := collectionSpacePath(root, storageBenchField(m))
@@ -612,11 +621,7 @@ func storageBenchDisk(t *testing.T, c storageBenchConfig) storageBenchBytes {
 			if err := readCollectionJSON(filepath.Join(dir, "spec.json"), &space); err != nil {
 				t.Fatal(err)
 			}
-			for _, n := range space.Generations {
-				latest[dir] = max(latest[dir], n)
-				idx, meta := collectionGenerationFiles(dir, n)
-				committed[idx], committed[meta] = true, true
-			}
+			catalogs[dir] = space
 		}
 	}
 	err := filepath.WalkDir(root, func(path string, e os.DirEntry, err error) error {
@@ -648,27 +653,26 @@ func storageBenchDisk(t *testing.T, c storageBenchConfig) storageBenchBytes {
 			b.CurrentVector += n
 		case c.Backend == "sidecar" && name == "metadata.json":
 			b.CurrentMetadata += n
-		case c.Backend == "collection" && (strings.HasPrefix(name, "index-") || strings.HasPrefix(name, "metadata-")):
-			if !committed[path] {
-				b.Temporary += n
-				break
-			}
+		case c.Backend == "collection" && storageBenchCollectionPayload(name):
 			gen, _, err := collectionFileGeneration(name)
 			if err != nil {
 				return err
 			}
-			current := gen == latest[filepath.Dir(path)]
-			if strings.HasPrefix(name, "index-") {
+			space := catalogs[filepath.Dir(path)]
+			current := storageBenchCurrentGeneration(space, gen)
+			committed := storageBenchCommittedBytes(space, gen, name, n)
+			b.Temporary += n - committed
+			if !strings.HasPrefix(name, "metadata-") {
 				if current {
-					b.CurrentVector += n
+					b.CurrentVector += committed
 				} else {
-					b.HistoryVector += n
+					b.HistoryVector += committed
 				}
 			} else {
 				if current {
-					b.CurrentMetadata += n
+					b.CurrentMetadata += committed
 				} else {
-					b.HistoryMetadata += n
+					b.HistoryMetadata += committed
 				}
 			}
 		default:
@@ -680,6 +684,24 @@ func storageBenchDisk(t *testing.T, c storageBenchConfig) storageBenchBytes {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func storageBenchCollectionPayload(name string) bool {
+	return strings.HasPrefix(name, "index-") || strings.HasPrefix(name, "metadata-") || strings.HasPrefix(name, collectionDeltaPrefix)
+}
+
+func storageBenchCurrentGeneration(space collectionSpace, generation uint64) bool {
+	return len(space.Generations) > 0 && generation == space.Generations[len(space.Generations)-1]
+}
+
+func storageBenchCommittedBytes(space collectionSpace, generation uint64, name string, size int64) int64 {
+	if !slices.Contains(space.Generations, generation) {
+		return 0
+	}
+	if strings.HasPrefix(name, collectionDeltaPrefix) && storageBenchCurrentGeneration(space, generation) {
+		return min(size, space.DeltaLength)
+	}
+	return size
 }
 
 type storageBenchMonitor struct {
@@ -723,8 +745,7 @@ func (m *storageBenchMonitor) sample() {
 		total += info.Size()
 		if strings.Contains(path, ".pending-") || strings.HasPrefix(e.Name(), ".bluge-") {
 			temporary += info.Size()
-		} else if strings.HasPrefix(filepath.Base(filepath.Dir(path)), "space-") &&
-			(strings.HasPrefix(e.Name(), "index-") || strings.HasPrefix(e.Name(), "metadata-")) {
+		} else if strings.HasPrefix(filepath.Base(filepath.Dir(path)), "space-") && storageBenchCollectionPayload(e.Name()) {
 			// Final filenames can exist before the catalog publication point.
 			// Count those files as temporary too, not just .pending directories.
 			generation, recognized, err := collectionFileGeneration(e.Name())
@@ -740,16 +761,7 @@ func (m *storageBenchMonitor) sample() {
 					catalogs[dir] = space
 				}
 				if space != nil {
-					committed := false
-					for _, n := range space.Generations {
-						if n == generation {
-							committed = true
-							break
-						}
-					}
-					if !committed {
-						temporary += info.Size()
-					}
+					temporary += info.Size() - storageBenchCommittedBytes(*space, generation, e.Name(), info.Size())
 				}
 			}
 		}

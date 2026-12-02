@@ -189,6 +189,7 @@ func phase0Collection(t *testing.T, library string, options USearchVectorOptions
 	record := phase0CollectionUpdate(t, c)
 	phase0Check(t, c.DeleteDocuments(phase0IDs[1]))
 	phase0Check(t, c.UpsertVectors(spec.ID, []VectorRecord{record}))
+	phase0Check(t, c.CompactVectors(spec.ID))
 	phase0ReadCollection(t, read, spec, 1, phase0IDs[0], phase0IDs[2])
 	return metadata.IndexSize
 }
@@ -228,6 +229,7 @@ func TestCollectionPhase0ExclusionAndReadOnlyGeneration(t *testing.T) {
 			file := phase0CheckRevisionFilter(t, reader, spec, storage == vectorBackendUSearchName)
 			phase0CheckConcurrentSearch(t, reader, spec)
 			phase0Check(t, c.UpsertVectors(spec.ID, []VectorRecord{record}))
+			phase0Check(t, c.CompactVectors(spec.ID))
 			_, err = os.Stat(indexPath)
 			phase0Check(t, err)
 			phase0Check(t, reader.Close())

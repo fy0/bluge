@@ -83,10 +83,14 @@ func VerifyCollection(ctx context.Context, config CollectionConfig, spaceIDs ...
 			if err := collectionContextError(ctx); err != nil {
 				return err
 			}
-			space.Generation = generation
-			if _, err := loadCollectionVectorMetadata(config, space); err != nil {
+			base := space
+			base.Generation = generation
+			if _, err := loadCollectionVectorMetadata(config, base); err != nil {
 				return fmt.Errorf("%w: verify %s generation %d: %w", ErrCollectionCorrupt, space.Spec.ID, generation, err)
 			}
+		}
+		if _, err := readCollectionDelta(collectionSpacePath(config.Path, space.Spec.ID), space); err != nil {
+			return fmt.Errorf("verify %s generation %d: %w", space.Spec.ID, space.Generation, err)
 		}
 	}
 	return nil
@@ -144,6 +148,8 @@ func collectionFileGeneration(name string) (uint64, bool, error) {
 		raw = strings.TrimPrefix(name, "index-")
 	case strings.HasPrefix(name, "lease-") && strings.HasSuffix(name, ".lock"):
 		raw = strings.TrimSuffix(strings.TrimPrefix(name, "lease-"), ".lock")
+	case strings.HasPrefix(name, collectionDeltaPrefix) && strings.HasSuffix(name, collectionDeltaSuffix):
+		raw = strings.TrimSuffix(strings.TrimPrefix(name, collectionDeltaPrefix), collectionDeltaSuffix)
 	default:
 		return 0, false, nil
 	}

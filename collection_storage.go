@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -27,11 +28,15 @@ type collectionManifest struct {
 }
 
 type collectionSpace struct {
-	Version     int             `json:"version"`
-	CorpusID    string          `json:"corpus_id"`
-	Spec        VectorSpaceSpec `json:"spec"`
-	Generation  uint64          `json:"-"`
-	Generations []uint64        `json:"generations"`
+	Version      int                `json:"version"`
+	CorpusID     string             `json:"corpus_id"`
+	Spec         VectorSpaceSpec    `json:"spec"`
+	Storage      string             `json:"storage"`
+	Quantization VectorQuantization `json:"quantization,omitempty"`
+	Generation   uint64             `json:"-"`
+	Generations  []uint64           `json:"generations"`
+	DeltaLength  int64              `json:"delta_length,omitempty"`
+	DeltaRecords int                `json:"delta_records,omitempty"`
 }
 
 type collectionVectorMetadata struct {
@@ -126,12 +131,11 @@ func loadCollectionSpaces(root, corpus string, spaceIDs ...string) (map[string]c
 			"space-"+space.Spec.ID != e.Name() {
 			return nil, fmt.Errorf("%w: invalid vector space %q", ErrCollectionCorrupt, e.Name())
 		}
-		space.Generations, err = collectionCatalogGenerations(dir, space)
-		if err != nil {
-			return nil, err
-		}
 		if len(space.Generations) != 0 {
 			space.Generation = space.Generations[len(space.Generations)-1]
+		}
+		if err := validateCollectionCatalog(dir, space); err != nil {
+			return nil, err
 		}
 		spaces[space.Spec.ID] = space
 	}
@@ -145,7 +149,7 @@ func checkCollectionMissingSpec(dir string) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, "index-") || strings.HasPrefix(name, "metadata-") {
+		if strings.HasPrefix(name, "index-") || strings.HasPrefix(name, "metadata-") || strings.HasPrefix(name, collectionDeltaPrefix) {
 			return fmt.Errorf("%w: missing vector space specification", ErrCollectionCorrupt)
 		}
 	}
@@ -235,7 +239,7 @@ func syncCollectionFile(path string) error {
 func loadCollectionVectorMetadata(config CollectionConfig, space collectionSpace) (*collectionVectorMetadata, error) {
 	if space.Generation == 0 {
 		return &collectionVectorMetadata{Version: collectionFormatVersion, CorpusID: space.CorpusID,
-			Spec: space.Spec, Storage: config.VectorStorage, Revisions: make(map[Identifier]string)}, nil
+			Spec: space.Spec, Storage: space.Storage, Revisions: make(map[Identifier]string)}, nil
 	}
 	dir := collectionSpacePath(config.Path, space.Spec.ID)
 	indexPath, metadataPath := collectionGenerationFiles(dir, space.Generation)
@@ -244,14 +248,14 @@ func loadCollectionVectorMetadata(config CollectionConfig, space collectionSpace
 		return nil, err
 	}
 	if m.Version != collectionFormatVersion || m.CorpusID != space.CorpusID || m.Spec != space.Spec ||
-		m.Generation != space.Generation || m.Storage != config.VectorStorage || m.Revisions == nil {
+		m.Generation != space.Generation || m.Storage != space.Storage || m.Revisions == nil {
 		return nil, fmt.Errorf("%w: vector metadata mismatch", ErrCollectionCorrupt)
 	}
 	info, err := os.Stat(indexPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCollectionCorrupt, err)
 	}
-	if info.Size() != m.IndexSize {
+	if info.Size() != m.IndexSize || (m.IndexSize == 0 && len(m.Revisions) != 0) {
 		return nil, fmt.Errorf("%w: index size mismatch", ErrCollectionCorrupt)
 	}
 	for id, revision := range m.Revisions {
@@ -268,6 +272,9 @@ func loadCollectionVectorMetadata(config CollectionConfig, space collectionSpace
 }
 
 func validateCollectionNativeMetadata(m *collectionVectorMetadata) error {
+	if len(m.Revisions) == 0 && m.IndexSize == 0 {
+		return nil
+	}
 	field := VectorFieldSpec{Name: m.Spec.Field, Dims: m.Spec.Dims, Similarity: m.Spec.Similarity}
 	if m.Native == nil || m.Native.Version != usearchManifestVersion || m.Native.NextKey == 0 ||
 		len(m.Native.Fields) != 1 || m.Native.Fields[m.Spec.Field] != field {
@@ -292,9 +299,9 @@ func validateCollectionNativeMetadata(m *collectionVectorMetadata) error {
 func openCollectionVectors(config CollectionConfig, space collectionSpace,
 	m *collectionVectorMetadata, staging string) (VectorIndex, error) {
 	indexPath, _ := collectionGenerationFiles(collectionSpacePath(config.Path, space.Spec.ID), space.Generation)
-	if config.VectorStorage == vectorBackendFlatName {
+	if space.Storage == vectorBackendFlatName {
 		f := newFlatVectorIndex("")
-		if space.Generation != 0 {
+		if m.IndexSize != 0 || len(m.Revisions) != 0 {
 			var err error
 			f, err = loadFlatVectorIndex(indexPath)
 			if err != nil {
@@ -323,13 +330,15 @@ func openCollectionUSearch(config CollectionConfig, space collectionSpace, m *co
 	if m.Native != nil {
 		native = *m.Native
 	}
-	u := &usearchVectorIndex{api: api, root: staging, options: config.USearchOptions, manifest: native,
+	options := config.USearchOptions
+	options.Quantization = space.Quantization
+	u := &usearchVectorIndex{api: api, root: staging, options: options, manifest: native,
 		readOnly: staging == "",
 		reverse:  make(map[uint64]Identifier, len(native.IDs)), indices: make(map[string]unsafe.Pointer)}
 	for id, key := range native.IDs {
 		u.reverse[key] = Identifier(id)
 	}
-	if space.Generation == 0 {
+	if m.IndexSize == 0 && len(m.Revisions) == 0 {
 		return u, nil
 	}
 	var handle unsafe.Pointer
@@ -395,11 +404,75 @@ func (c *Collection) UpsertVectors(spaceID string, records []VectorRecord) error
 	if err != nil {
 		return err
 	}
+	if space.Generation != 0 && len(records) <= c.config.DeltaMaxRecords-space.DeltaRecords {
+		size := collectionDeltaPayloadSize(records)
+		writeSize := size + collectionDeltaFrameHead
+		if space.DeltaLength == 0 {
+			writeSize += int64(len(collectionDeltaHeader))
+		}
+		if size <= maxVectorBlobSize && writeSize <= c.config.DeltaMaxBytes-space.DeltaLength {
+			return c.appendDelta(space, records, size)
+		}
+	}
+	return c.consolidateSpace(space, nil, records, seen)
+}
+
+// CompactVectors merges the committed delta and removes stale vectors in the selected spaces.
+func (c *Collection) CompactVectors(spaceIDs ...string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.check(); err != nil {
+		return err
+	}
+	spaces, err := selectCollectionSpaces(c.spaces, spaceIDs)
+	if err != nil {
+		return err
+	}
+	for _, spec := range sortedCollectionSpecs(spaces) {
+		space := spaces[spec.ID]
+		if space.Generation == 0 {
+			continue
+		}
+		if err := c.compactSpace(space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Collection) compactSpace(space collectionSpace) error {
+	if err := c.loadRevisions(); err != nil {
+		return err
+	}
 	m, err := loadCollectionVectorMetadata(c.config, space)
 	if err != nil {
 		return err
 	}
-	dir := collectionSpacePath(c.config.Path, spaceID)
+	if space.DeltaRecords != 0 {
+		return c.consolidateSpace(space, m, nil, nil)
+	}
+	for id, revision := range m.Revisions {
+		if c.revisions[id] != revision {
+			return c.consolidateSpace(space, m, nil, nil)
+		}
+	}
+	return nil
+}
+
+func (c *Collection) consolidateSpace(space collectionSpace, m *collectionVectorMetadata,
+	records []VectorRecord, seen map[Identifier]bool) (retErr error) {
+	if m == nil {
+		var err error
+		m, err = loadCollectionVectorMetadata(c.config, space)
+		if err != nil {
+			return err
+		}
+	}
+	dir := collectionSpacePath(c.config.Path, space.Spec.ID)
+	delta, err := readCollectionDelta(dir, space)
+	if err != nil {
+		return err
+	}
 	last, err := collectionGeneration(dir)
 	if err != nil {
 		return err
@@ -408,8 +481,16 @@ func (c *Collection) UpsertVectors(spaceID string, records []VectorRecord) error
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staging)
-	source, err := c.stageVectors(space, m, staging, records, seen)
+	defer func() {
+		if err := os.RemoveAll(staging); err != nil {
+			if retErr != nil {
+				retErr = errors.Join(retErr, err)
+			} else {
+				c.maintenanceErr = errors.Join(c.maintenanceErr, err)
+			}
+		}
+	}()
+	source, err := c.stageVectors(space, m, staging, delta, records, seen)
 	if err != nil {
 		return err
 	}
@@ -418,29 +499,55 @@ func (c *Collection) UpsertVectors(spaceID string, records []VectorRecord) error
 }
 
 func (c *Collection) vectorChanges(m *collectionVectorMetadata, records []VectorRecord,
-	seen map[Identifier]bool) []VectorChange {
-	changes := make([]VectorChange, 0, len(records))
+	seen map[Identifier]bool, delta map[Identifier]VectorRecord) []VectorChange {
+	changes := make([]VectorChange, 0, len(records)+len(delta))
 	for id, revision := range m.Revisions {
-		if c.revisions[id] != revision && !seen[id] {
+		rec, covered := delta[id]
+		if covered {
+			revision = rec.Revision
+		}
+		if !seen[id] && c.revisions[id] != revision {
 			changes = append(changes, VectorChange{ID: id, Delete: true})
 			delete(m.Revisions, id)
 		}
 	}
+	for _, id := range sortedMapKeys(delta) {
+		rec := delta[id]
+		if !seen[id] && c.revisions[id] == rec.Revision {
+			changes = append(changes, collectionVectorChange(m, rec))
+		}
+	}
 	for _, r := range records {
-		changes = append(changes, VectorChange{ID: r.ID, Field: m.Spec.Field, Vector: r.Vector, Similarity: m.Spec.Similarity})
-		m.Revisions[r.ID] = r.Revision
+		changes = append(changes, collectionVectorChange(m, r))
 	}
 	return changes
 }
 
+func collectionVectorChange(m *collectionVectorMetadata, record VectorRecord) VectorChange {
+	m.Revisions[record.ID] = record.Revision
+	return VectorChange{ID: record.ID, Field: m.Spec.Field, Vector: record.Vector, Similarity: m.Spec.Similarity}
+}
+
 func (c *Collection) stageVectors(space collectionSpace, m *collectionVectorMetadata,
-	staging string, records []VectorRecord, seen map[Identifier]bool) (source string, err error) {
+	staging string, delta map[Identifier]VectorRecord, records []VectorRecord, seen map[Identifier]bool) (source string, err error) {
 	vectors, err := openCollectionVectors(c.config, space, m, staging)
 	if err != nil {
 		return "", err
 	}
 	defer func() { err = errors.Join(err, vectors.Close()) }()
-	changes := c.vectorChanges(m, records, seen)
+	changes := c.vectorChanges(m, records, seen, delta)
+	if len(m.Revisions) == 0 {
+		m.Native = nil
+		file, err := os.CreateTemp(staging, "empty-*")
+		if err != nil {
+			return "", err
+		}
+		return file.Name(), file.Close()
+	}
+	if len(changes) == 0 {
+		path, _ := collectionGenerationFiles(collectionSpacePath(c.config.Path, space.Spec.ID), space.Generation)
+		return stageCollectionUnchangedBase(staging, path)
+	}
 	if err := vectors.(vectorBatchTransaction).applyVectorBatch(changes, func() error { return nil }); err != nil {
 		return "", err
 	}
@@ -454,6 +561,19 @@ func (c *Collection) stageVectors(space collectionSpace, m *collectionVectorMeta
 		return usearchFieldPath(staging, space.Spec.Field), nil
 	}
 	return filepath.Join(staging, "index.flat"), nil
+}
+
+func stageCollectionUnchangedBase(staging, path string) (string, error) {
+	source, err := os.Open(path) // #nosec G703
+	if err != nil {
+		return "", err
+	}
+	target, err := os.CreateTemp(staging, "index-*")
+	if err != nil {
+		return "", errors.Join(err, source.Close())
+	}
+	_, err = io.Copy(target, source)
+	return target.Name(), errors.Join(err, source.Close(), target.Close())
 }
 
 func validateCollectionVectorRecords(spec VectorSpaceSpec, records []VectorRecord,
@@ -500,32 +620,35 @@ func (c *Collection) publishVectors(space collectionSpace, m *collectionVectorMe
 	if err := writeCollectionJSON(metadataPath, m); err != nil {
 		return err
 	}
-	if err := c.commitVectorGeneration(space, m.Generation); err != nil {
+	if err := c.commitCollectionSpace(space.Spec.ID, func(current *collectionSpace) {
+		current.Generation = m.Generation
+		current.Generations = append(current.Generations, m.Generation)
+		current.DeltaLength, current.DeltaRecords = 0, 0
+	}); err != nil {
 		return err
 	}
 	_, c.maintenanceErr = maintainCollection(context.Background(), c.config, c.corpus, space.Spec.ID)
 	return nil
 }
 
-func (c *Collection) commitVectorGeneration(space collectionSpace, generation uint64) error {
+func (c *Collection) commitCollectionSpace(id string, update func(*collectionSpace)) (retErr error) {
 	gate, err := lockCollectionCoordinator(context.Background(), c.config.Path)
 	if err != nil {
 		return err
 	}
-	defer gate.Close()
+	defer func() { retErr = errors.Join(retErr, gate.Close()) }()
 	// Maintenance may have removed older generations since this space was cached.
-	spaces, err := loadCollectionSpaces(c.config.Path, c.corpus, space.Spec.ID)
+	spaces, err := loadCollectionSpaces(c.config.Path, c.corpus, id)
 	if err != nil {
 		return err
 	}
-	current := spaces[space.Spec.ID]
-	current.Generation = generation
-	current.Generations = append(current.Generations, generation)
-	dir := collectionSpacePath(c.config.Path, space.Spec.ID)
+	current := spaces[id]
+	update(&current)
+	dir := collectionSpacePath(c.config.Path, id)
 	if err := writeCollectionSpace(dir, &current); err != nil {
 		c.writeErr = err
 		return err
 	}
-	c.spaces[space.Spec.ID] = current
+	c.spaces[id] = current
 	return nil
 }

@@ -4,6 +4,7 @@
 package bluge
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -22,11 +23,23 @@ type CollectionReader struct {
 	text      *Reader
 	spaces    map[string]collectionSpace
 	views     map[string]*Reader
-	metadata  map[string]*collectionVectorMetadata
+	snapshots map[string]*collectionSpaceSnapshot
 	revisions map[Identifier]string
 	ids       []Identifier
 	closed    bool
 	leases    []lock.LockedFile
+}
+
+type collectionSpaceSnapshot struct {
+	base  *collectionVectorMetadata
+	delta map[Identifier]VectorRecord
+}
+
+func (s *collectionSpaceSnapshot) revision(id Identifier) string {
+	if rec, ok := s.delta[id]; ok {
+		return rec.Revision
+	}
+	return s.base.Revisions[id]
 }
 
 func OpenCollectionReader(config CollectionConfig, spaceIDs ...string) (*CollectionReader, error) {
@@ -65,7 +78,7 @@ func newCollectionReader(config CollectionConfig, text *Reader,
 		copySpaces[id] = space
 	}
 	return &CollectionReader{config: config, text: text, spaces: copySpaces,
-		views: make(map[string]*Reader), metadata: make(map[string]*collectionVectorMetadata),
+		views: make(map[string]*Reader), snapshots: make(map[string]*collectionSpaceSnapshot),
 		leases: leases}, nil
 }
 
@@ -211,27 +224,41 @@ func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (*R
 	if view := r.views[spaceID]; view != nil {
 		return view, nil
 	}
-	m, err := r.vectorMetadata(ctx, spaceID)
+	snapshot, err := r.vectorSnapshot(ctx, spaceID)
 	if err != nil {
 		return nil, err
 	}
 	var raw VectorIndex
-	if m.Generation != 0 {
+	m := snapshot.base
+	if len(m.Revisions) != 0 || m.IndexSize != 0 {
 		raw, err = openCollectionVectors(r.config, r.spaces[spaceID], m, "")
 		if err != nil {
 			return nil, err
 		}
 	}
-	allowed, excluded := collectionRevisionFilter(m.Revisions, r.revisions)
-	view := r.text.vectorView(&collectionVectorView{spec: m.Spec, raw: raw, allowed: allowed, excluded: excluded})
+	deltaLive := make(map[Identifier][]float32)
+	deltaIDs := make(map[Identifier]struct{}, len(snapshot.delta))
+	for id, record := range snapshot.delta {
+		deltaIDs[id] = struct{}{}
+		if r.revisions[id] == record.Revision {
+			deltaLive[id] = record.Vector
+		}
+	}
+	allowed, excluded := collectionRevisionFilter(m.Revisions, r.revisions, deltaIDs)
+	view := r.text.vectorView(&collectionVectorView{spec: m.Spec, raw: raw, allowed: allowed, excluded: excluded, deltaLive: deltaLive})
 	r.views[spaceID] = view
 	return view, nil
 }
 
-func collectionRevisionFilter(stored, current map[Identifier]string) (allowed, excluded map[Identifier]struct{}) {
+func collectionRevisionFilter(stored, current map[Identifier]string,
+	overrides map[Identifier]struct{}) (allowed, excluded map[Identifier]struct{}) {
+	isLive := func(id Identifier, revision string) bool {
+		_, covered := overrides[id]
+		return !covered && current[id] == revision
+	}
 	stale := 0
 	for id, revision := range stored {
-		if current[id] != revision {
+		if !isLive(id, revision) {
 			stale++
 		}
 	}
@@ -242,7 +269,7 @@ func collectionRevisionFilter(stored, current map[Identifier]string) (allowed, e
 	if stale < live {
 		excluded = make(map[Identifier]struct{}, stale)
 		for id, revision := range stored {
-			if current[id] != revision {
+			if !isLive(id, revision) {
 				excluded[id] = struct{}{}
 			}
 		}
@@ -250,14 +277,14 @@ func collectionRevisionFilter(stored, current map[Identifier]string) (allowed, e
 	}
 	allowed = make(map[Identifier]struct{}, live)
 	for id, revision := range stored {
-		if current[id] == revision {
+		if isLive(id, revision) {
 			allowed[id] = struct{}{}
 		}
 	}
 	return allowed, nil
 }
 
-func (r *CollectionReader) vectorMetadata(ctx context.Context, spaceID string) (*collectionVectorMetadata, error) {
+func (r *CollectionReader) vectorSnapshot(ctx context.Context, spaceID string) (*collectionSpaceSnapshot, error) {
 	space, ok := r.spaces[spaceID]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrVectorSpaceNotFound, spaceID)
@@ -269,15 +296,20 @@ func (r *CollectionReader) vectorMetadata(ctx context.Context, spaceID string) (
 			return nil, err
 		}
 	}
-	if m := r.metadata[spaceID]; m != nil {
-		return m, nil
+	if snapshot := r.snapshots[spaceID]; snapshot != nil {
+		return snapshot, nil
 	}
 	m, err := loadCollectionVectorMetadata(r.config, space)
 	if err != nil {
 		return nil, err
 	}
-	r.metadata[spaceID] = m
-	return m, nil
+	delta, err := readCollectionDelta(collectionSpacePath(r.config.Path, spaceID), space)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &collectionSpaceSnapshot{base: m, delta: delta}
+	r.snapshots[spaceID] = snapshot
+	return snapshot, nil
 }
 
 // Pagination is bound to this reader's revision snapshot.
@@ -295,7 +327,7 @@ func (r *CollectionReader) PendingVectors(ctx context.Context, spaceID string, a
 	}
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
-	m, err := r.vectorMetadata(ctx, spaceID)
+	snapshot, err := r.vectorSnapshot(ctx, spaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +344,7 @@ func (r *CollectionReader) PendingVectors(ctx context.Context, spaceID string, a
 		if err := collectionContextError(ctx); err != nil {
 			return nil, err
 		}
-		if m.Revisions[id] != r.revisions[id] {
+		if snapshot.revision(id) != r.revisions[id] {
 			result = append(result, DocumentRevision{ID: id, Revision: r.revisions[id]})
 			if len(result) == limit {
 				break
@@ -343,20 +375,29 @@ func (r *CollectionReader) VectorStatus(ctx context.Context, spaceID string) (Ve
 	}
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
-	m, err := r.vectorMetadata(ctx, spaceID)
+	snapshot, err := r.vectorSnapshot(ctx, spaceID)
 	if err != nil {
 		return status, err
 	}
-	status.Spec, status.Generation, status.Documents = m.Spec, m.Generation, len(r.revisions)
-	for id, revision := range m.Revisions {
-		if r.revisions[id] == revision {
-			status.ValidVectors++
-		} else {
-			status.StaleVectors++
+	status.Spec, status.Generation, status.Documents = snapshot.base.Spec, snapshot.base.Generation, len(r.revisions)
+	for id, revision := range snapshot.base.Revisions {
+		if _, covered := snapshot.delta[id]; !covered {
+			status.countVector(r.revisions[id] == revision)
 		}
+	}
+	for id, record := range snapshot.delta {
+		status.countVector(r.revisions[id] == record.Revision)
 	}
 	status.PendingVectors = status.Documents - status.ValidVectors
 	return status, nil
+}
+
+func (s *VectorSpaceStatus) countVector(live bool) {
+	if live {
+		s.ValidVectors++
+	} else {
+		s.StaleVectors++
+	}
 }
 
 func (r *CollectionReader) Close() error {
@@ -381,10 +422,11 @@ func collectionContextError(ctx context.Context) error {
 }
 
 type collectionVectorView struct {
-	spec     VectorSpaceSpec
-	raw      VectorIndex
-	allowed  map[Identifier]struct{}
-	excluded map[Identifier]struct{}
+	spec      VectorSpaceSpec
+	raw       VectorIndex
+	allowed   map[Identifier]struct{}
+	excluded  map[Identifier]struct{}
+	deltaLive map[Identifier][]float32
 }
 
 type vectorExclusionSearcher interface {
@@ -413,16 +455,49 @@ func (v *collectionVectorView) searchVectorCandidates(field string, query []floa
 	if field != v.spec.Field {
 		return nil, ErrVectorFieldNotFound
 	}
-	if v.raw == nil {
-		if len(query) != v.spec.Dims {
-			return nil, ErrVectorInvalidDimension
-		}
+	if len(query) != v.spec.Dims {
+		return nil, ErrVectorInvalidDimension
+	}
+	if len(v.deltaLive) == 0 {
+		return v.searchBase(field, query, k, candidates)
+	}
+	base, err := v.searchBase(field, query, k, candidates)
+	if err != nil {
+		return nil, err
+	}
+	hits := append(base, v.searchDelta(query, k, candidates)...)
+	sort.Slice(hits, func(first, second int) bool {
+		return betterFlatVectorHit(hits[first], hits[second])
+	})
+	return hits[:min(len(hits), k)], nil
+}
+
+func (v *collectionVectorView) searchBase(field string, query []float32, k int,
+	candidates map[Identifier]struct{}) ([]VectorHit, error) {
+	if v.raw == nil || (v.allowed != nil && len(v.allowed) == 0) {
 		return []VectorHit{}, nil
 	}
 	if v.excluded != nil && candidates == nil {
 		return v.raw.(vectorExclusionSearcher).searchVectorExcluded(field, query, k, v.excluded)
 	}
 	return searchVectorCandidates(v.raw, field, query, k, v.liveCandidates(candidates))
+}
+
+func (v *collectionVectorView) searchDelta(query []float32, k int, candidates map[Identifier]struct{}) []VectorHit {
+	hits := make(flatVectorHitHeap, 0, min(k, len(v.deltaLive)))
+	for id, vector := range v.deltaLive {
+		if _, ok := candidates[id]; candidates != nil && !ok {
+			continue
+		}
+		hit := VectorHit{ID: id, Score: vectorScore(v.spec.Similarity, query, vector)}
+		if len(hits) < k {
+			heap.Push(&hits, hit)
+		} else if betterFlatVectorHit(hit, hits[0]) {
+			hits[0] = hit
+			heap.Fix(&hits, 0)
+		}
+	}
+	return hits
 }
 
 func (v *collectionVectorView) liveCandidates(candidates map[Identifier]struct{}) map[Identifier]struct{} {

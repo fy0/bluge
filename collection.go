@@ -28,17 +28,19 @@ var (
 )
 
 const (
-	collectionFormatVersion = 3
+	collectionFormatVersion = 4
 	collectionVectorField   = "embedding"
 	collectionRevisionField = "_collection_revision"
 )
 
 type CollectionConfig struct {
-	Path           string
-	TextConfig     Config
-	VectorStorage  string
-	LibraryPath    string
-	USearchOptions USearchVectorOptions
+	Path            string
+	TextConfig      Config
+	VectorStorage   string
+	LibraryPath     string
+	USearchOptions  USearchVectorOptions
+	DeltaMaxRecords int
+	DeltaMaxBytes   int64
 }
 
 func DefaultCollectionConfig(path string) CollectionConfig {
@@ -64,6 +66,15 @@ func (c CollectionConfig) normalized() (CollectionConfig, error) {
 	if c.VectorStorage != vectorBackendFlatName && c.VectorStorage != vectorBackendUSearchName {
 		return c, fmt.Errorf("unsupported collection vector storage %q", c.VectorStorage)
 	}
+	if c.DeltaMaxRecords < 0 || c.DeltaMaxBytes < 0 {
+		return c, errors.New("collection delta limits must not be negative")
+	}
+	if c.DeltaMaxRecords == 0 {
+		c.DeltaMaxRecords = 4096
+	}
+	if c.DeltaMaxBytes == 0 {
+		c.DeltaMaxBytes = 32 << 20
+	}
 	c.USearchOptions, err = c.USearchOptions.normalized()
 	if err != nil {
 		return c, err
@@ -84,13 +95,15 @@ func (c CollectionConfig) normalized() (CollectionConfig, error) {
 }
 
 type VectorSpaceSpec struct {
-	ID            string           `json:"id"`
-	Field         string           `json:"field"`
-	Model         string           `json:"model"`
-	ModelRevision string           `json:"model_revision"`
-	Preprocessing string           `json:"preprocessing"`
-	Dims          int              `json:"dims"`
-	Similarity    VectorSimilarity `json:"similarity"`
+	ID            string             `json:"id"`
+	Field         string             `json:"field"`
+	Model         string             `json:"model"`
+	ModelRevision string             `json:"model_revision"`
+	Preprocessing string             `json:"preprocessing"`
+	Dims          int                `json:"dims"`
+	Similarity    VectorSimilarity   `json:"similarity"`
+	Storage       string             `json:"storage,omitempty"`
+	Quantization  VectorQuantization `json:"quantization,omitempty"`
 }
 
 func (s VectorSpaceSpec) validate() error {
@@ -347,8 +360,12 @@ func (c *Collection) CreateVectorSpace(spec VectorSpaceSpec) error {
 	if err := spec.validate(); err != nil {
 		return err
 	}
+	space := newCollectionSpace(c.config, c.corpus, spec)
+	if err := space.validateStorage(); err != nil {
+		return err
+	}
 	if existing, ok := c.spaces[spec.ID]; ok {
-		if existing.Spec == spec {
+		if existing.Spec == spec && existing.Storage == space.Storage && existing.Quantization == space.Quantization {
 			return nil
 		}
 		return errors.New("vector space specification is immutable; choose a new ID")
@@ -362,7 +379,6 @@ func (c *Collection) CreateVectorSpace(spec VectorSpaceSpec) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	space := collectionSpace{Version: collectionFormatVersion, CorpusID: c.corpus, Spec: spec, Generations: make([]uint64, 0)}
 	if err := writeCollectionSpace(dir, &space); err != nil {
 		return err
 	}
