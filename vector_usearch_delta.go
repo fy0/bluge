@@ -20,7 +20,7 @@ import (
 
 const (
 	usearchDeltaHeader     = "BVDL\x01\x00\x00\x00"
-	usearchDeltaFrameHead  = 9
+	usearchDeltaFrameHead  = 13
 	usearchDeltaSeqSize    = 8
 	usearchDeltaCountSize  = 4
 	usearchDeltaOpMinSize  = 10
@@ -134,7 +134,8 @@ func sealUsearchDeltaFrame(frame []byte, kind usearchDeltaKind) {
 	payload := frame[usearchDeltaFrameHead:]
 	frame[0] = byte(kind)
 	binary.LittleEndian.PutUint32(frame[1:5], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(frame[5:9], usearchDeltaChecksum(frame[:1], payload))
+	binary.LittleEndian.PutUint32(frame[5:9], crc32.ChecksumIEEE(frame[:5]))
+	binary.LittleEndian.PutUint32(frame[9:13], usearchDeltaChecksum(frame[:1], payload))
 }
 
 func usearchDeltaChecksum(kind, payload []byte) uint32 {
@@ -298,6 +299,9 @@ func readUsearchDeltaFrame(reader io.Reader, remaining int64) (usearchDeltaKind,
 		}
 		return 0, usearchDeltaBatch{}, 0, err
 	}
+	if binary.LittleEndian.Uint32(header[5:9]) != crc32.ChecksumIEEE(header[:5]) {
+		return 0, usearchDeltaBatch{}, 0, errors.New("usearch delta header CRC32 mismatch")
+	}
 	length := binary.LittleEndian.Uint32(header[1:5])
 	if length > maxVectorBlobSize {
 		return 0, usearchDeltaBatch{}, 0, fmt.Errorf("oversized usearch delta payload: %d bytes", length)
@@ -313,7 +317,7 @@ func readUsearchDeltaFrame(reader io.Reader, remaining int64) (usearchDeltaKind,
 		}
 		return 0, usearchDeltaBatch{}, 0, err
 	}
-	if binary.LittleEndian.Uint32(header[5:9]) != usearchDeltaChecksum(header[:1], payload) {
+	if binary.LittleEndian.Uint32(header[9:13]) != usearchDeltaChecksum(header[:1], payload) {
 		return 0, usearchDeltaBatch{}, 0, errors.New("usearch delta CRC32 mismatch")
 	}
 	kind := usearchDeltaKind(header[0])
@@ -323,16 +327,24 @@ func readUsearchDeltaFrame(reader io.Reader, remaining int64) (usearchDeltaKind,
 
 func (r *usearchDeltaReplay) replayRecord(kind usearchDeltaKind, batch usearchDeltaBatch) error {
 	switch kind {
-	case deltaRecordCommitted, deltaRecordPrepare:
+	case deltaRecordCommitted:
 		if r.pending != nil || batch.seq <= r.lastSeq {
 			return fmt.Errorf("unexpected usearch delta batch sequence %d", batch.seq)
 		}
-		if kind == deltaRecordPrepare {
-			r.pending = &usearchPendingBatch{usearchDeltaBatch: batch, startOffset: r.validOffset}
-		} else {
-			r.committed = append(r.committed, batch)
-			r.lastSeq = batch.seq
+		r.committed = append(r.committed, batch)
+		r.lastSeq = batch.seq
+	case deltaRecordPrepare:
+		if r.pending != nil {
+			if r.pending.seq != batch.seq {
+				return fmt.Errorf("unexpected usearch delta batch sequence %d", batch.seq)
+			}
+			r.pending.ops = append(r.pending.ops, batch.ops...)
+			return nil
 		}
+		if batch.seq <= r.lastSeq {
+			return fmt.Errorf("unexpected usearch delta batch sequence %d", batch.seq)
+		}
+		r.pending = &usearchPendingBatch{usearchDeltaBatch: batch, startOffset: r.validOffset}
 	case deltaRecordCommit, deltaRecordAbort:
 		if r.pending == nil || r.pending.seq != batch.seq {
 			return fmt.Errorf("unmatched usearch delta marker sequence %d", batch.seq)
@@ -384,20 +396,48 @@ func truncateUsearchDelta(file *os.File, offset int64) error {
 
 func openUSearchVectorIndexReadOnly(api usearchNativeAPI, root string, options USearchVectorOptions) (*usearchVectorIndex, error) {
 	for range 4 {
-		manifest, err := readUsearchManifest(root)
+		manifest, before, err := readUsearchManifestWithStat(root)
 		if err != nil {
 			return nil, err
 		}
 		u, loadErr := loadUSearchVectorIndex(api, root, options, manifest, true)
-		if loadErr == nil {
-			return u, nil
+		if sameUsearchManifestFile(root, before) {
+			return u, loadErr
 		}
-		generation, err := readUsearchGeneration(root)
-		if err != nil || generation == manifest.Generation {
-			return nil, loadErr
+		if u != nil {
+			_ = u.Close()
 		}
 	}
 	return nil, errors.New("usearch checkpoint generation kept changing during read-only open")
+}
+
+func readUsearchManifestWithStat(root string) (usearchManifest, os.FileInfo, error) {
+	file, err := os.Open(usearchManifestPath(root))
+	if errors.Is(err, os.ErrNotExist) {
+		return newUsearchManifest(), nil, nil
+	}
+	if err != nil {
+		return usearchManifest{}, nil, err
+	}
+	info, statErr := file.Stat()
+	var data []byte
+	var readErr error
+	if statErr == nil {
+		data, readErr = io.ReadAll(file)
+	}
+	if err := errors.Join(statErr, readErr, file.Close()); err != nil {
+		return usearchManifest{}, nil, err
+	}
+	manifest, err := decodeUsearchManifest(data)
+	return manifest, info, err
+}
+
+func sameUsearchManifestFile(root string, before os.FileInfo) bool {
+	after, err := os.Stat(usearchManifestPath(root))
+	if before == nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return err == nil && os.SameFile(before, after)
 }
 
 func loadUSearchVectorIndex(api usearchNativeAPI, root string, options USearchVectorOptions,
@@ -513,6 +553,9 @@ func (u *usearchVectorIndex) applyDeltaInMemory(ops []VectorChange) error {
 }
 
 func (u *usearchVectorIndex) applyDeltaChanges(changes []VectorChange, commit func() error) error {
+	if _, err := mergeVectorFieldSpecs(changes, u.manifest.Fields); err != nil {
+		return err
+	}
 	ops := normalizeVectorChanges(changes, u.manifest.IDs)
 	if len(ops) == 0 {
 		if commit != nil {
@@ -520,27 +563,19 @@ func (u *usearchVectorIndex) applyDeltaChanges(changes []VectorChange, commit fu
 		}
 		return nil
 	}
-	if _, err := mergeVectorFieldSpecs(ops, u.manifest.Fields); err != nil {
-		return err
-	}
 	seq := u.deltaSeq + 1
+	if commit != nil {
+		return u.applyPreparedDelta(ops, seq, commit)
+	}
 	size := usearchDeltaFrameSize(ops)
-	if size > maxVectorBlobSize+usearchDeltaFrameHead || size > u.options.CheckpointMaxDeltaBytes ||
-		(commit == nil && (size == u.options.CheckpointMaxDeltaBytes || len(ops) >= u.options.CheckpointMaxDeltaOps)) {
-		return u.applyCheckpointBatch(ops, seq, commit)
+	if size > maxVectorBlobSize+usearchDeltaFrameHead || size >= u.options.CheckpointMaxDeltaBytes ||
+		len(ops) >= u.options.CheckpointMaxDeltaOps {
+		return u.applyCheckpointBatch(ops, seq)
 	}
-	if commit == nil {
-		return u.applyCommittedDelta(ops, seq, int(size))
-	}
-	return u.applyPreparedDelta(ops, seq, int(size), commit)
+	return u.applyCommittedDelta(ops, seq, int(size))
 }
 
-func (u *usearchVectorIndex) applyCheckpointBatch(ops []VectorChange, seq uint64, commit func() error) error {
-	if commit != nil {
-		if err := commit(); err != nil {
-			return err
-		}
-	}
+func (u *usearchVectorIndex) applyCheckpointBatch(ops []VectorChange, seq uint64) error {
 	if err := u.applyDeltaInMemory(ops); err != nil {
 		return u.breakDelta(err)
 	}
@@ -561,12 +596,15 @@ func (u *usearchVectorIndex) applyCommittedDelta(ops []VectorChange, seq uint64,
 	return u.finishDeltaBatch(seq, len(ops))
 }
 
-func (u *usearchVectorIndex) applyPreparedDelta(ops []VectorChange, seq uint64, size int, commit func() error) error {
+func (u *usearchVectorIndex) applyPreparedDelta(ops []VectorChange, seq uint64, commit func() error) error {
 	prevOffset := max(u.deltaBytes, int64(len(usearchDeltaHeader)))
-	if err := u.appendDelta(encodeUsearchDeltaBatch(deltaRecordPrepare, seq, ops, size)); err != nil {
+	if err := u.appendPreparedFrames(seq, ops); err != nil {
 		return u.breakDelta(err)
 	}
 	if err := commit(); err != nil {
+		if errors.Is(err, index.ErrBatchPersistUncertain) {
+			return u.breakDelta(err)
+		}
 		if rollbackErr := u.rollbackDelta(seq, prevOffset); rollbackErr != nil {
 			return u.breakDelta(errors.Join(err, rollbackErr))
 		}
@@ -579,6 +617,39 @@ func (u *usearchVectorIndex) applyPreparedDelta(ops []VectorChange, seq uint64, 
 		return u.breakDelta(err)
 	}
 	return u.finishDeltaBatch(seq, len(ops))
+}
+
+func (u *usearchVectorIndex) appendPreparedFrames(seq uint64, ops []VectorChange) error {
+	const maxFrame = maxVectorBlobSize + usearchDeltaFrameHead
+	const overhead = int64(usearchDeltaFrameHead + usearchDeltaSeqSize + usearchDeltaCountSize)
+	start := 0
+	for start < len(ops) {
+		end, size := start, overhead
+		for end < len(ops) {
+			opSize := usearchDeltaOpSize(ops[end])
+			if overhead+opSize > maxFrame {
+				return fmt.Errorf("usearch delta operation exceeds %d byte frame limit", maxVectorBlobSize)
+			}
+			if end > start && size+opSize > maxFrame {
+				break
+			}
+			size += opSize
+			end++
+		}
+		if err := u.appendDelta(encodeUsearchDeltaBatch(deltaRecordPrepare, seq, ops[start:end], int(size))); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}
+
+func usearchDeltaOpSize(op VectorChange) int64 {
+	size := int64(1 + 8 + len(op.ID) + len(op.Field))
+	if !op.Delete {
+		size += 8 + int64(len(op.Similarity)) + int64(len(op.Vector))*4
+	}
+	return size
 }
 
 func (u *usearchVectorIndex) finishDeltaBatch(seq uint64, count int) error {
@@ -690,9 +761,10 @@ func (u *usearchVectorIndex) checkpointLocked(forceCompact bool) error {
 		return u.breakDelta(err)
 	}
 	u.manifest = next
-	closeErr := u.closeDelta()
+	_ = u.closeDelta()
 	u.deltaOps, u.deltaBytes = 0, 0
-	return errors.Join(closeErr, cleanupUsearchGenerations(u.root, next.Generation))
+	_ = cleanupUsearchGenerations(u.root, next.Generation)
+	return nil
 }
 
 func (u *usearchVectorIndex) saveCheckpointFields(generation uint64, forceCompact bool) ([]string, error) {

@@ -30,6 +30,10 @@ import (
 	segment "github.com/fy0/bluge/segment"
 )
 
+// ErrBatchPersistUncertain marks a batch that was applied to the in-memory root
+// snapshot before persistence returned an error; background retries may still persist it.
+var ErrBatchPersistUncertain = errors.New("batch persistence uncertain after introduction")
+
 type Writer struct {
 	stats Stats
 
@@ -410,6 +414,9 @@ func (s *Writer) prepareSegment(newSegment *segmentWrapper, idTerms []segment.Te
 	// optimistically prepare obsoletes outside of rootLock
 	if len(idTerms) > 0 {
 		root := s.currentSnapshot()
+		if root == nil {
+			return segment.ErrClosed
+		}
 		defer func() { _ = root.Close() }()
 		introduction.obsoletes = make(map[uint64]*roaring.Bitmap, len(root.segment))
 		for _, seg := range root.segment {
@@ -433,6 +440,9 @@ func (s *Writer) prepareSegment(newSegment *segmentWrapper, idTerms []segment.Te
 
 	if introduction.persisted != nil {
 		err = <-introduction.persisted
+		if err != nil {
+			err = fmt.Errorf("%w: %w", ErrBatchPersistUncertain, err)
+		}
 	}
 
 	introTime := uint64(time.Since(introStartTime))
@@ -447,7 +457,11 @@ func (s *Writer) prepareSegment(newSegment *segmentWrapper, idTerms []segment.Te
 // Reader returns a low-level accessor on the index data. Close it to
 // release associated resources.
 func (s *Writer) Reader() (*Snapshot, error) {
-	return s.currentSnapshot(), nil
+	snapshot := s.currentSnapshot()
+	if snapshot == nil {
+		return nil, segment.ErrClosed
+	}
+	return snapshot, nil
 }
 
 func (s *Writer) MemoryUsed() (memUsed uint64) {
@@ -590,9 +604,15 @@ func (s *Writer) readSnapshotData(snapshot *Snapshot, data *segment.Data) error 
 		return fmt.Errorf("truncated snapshot %d: missing CRC footer", snapshot.epoch)
 	}
 	end := data.Len() - crcWidth
+	payload := io.LimitReader(data.Reader(), int64(end))
+	var checksum *countHashReader
 	if s.config.ValidateSnapshotCRC {
-		checksum := newCountHashReader(data.Reader())
-		if _, err := io.CopyN(io.Discard, checksum, int64(end)); err != nil {
+		checksum = newCountHashReader(payload)
+		payload = checksum
+	}
+	read, parseErr := snapshot.ReadFrom(payload)
+	if checksum != nil {
+		if _, err := io.Copy(io.Discard, checksum); err != nil {
 			return fmt.Errorf("error reading snapshot %d for CRC: %w", snapshot.epoch, err)
 		}
 		fileCRCBytes, err := data.Read(end, data.Len())
@@ -605,9 +625,8 @@ func (s *Writer) readSnapshotData(snapshot *Snapshot, data *segment.Data) error 
 				snapshot.epoch, computedCRC, fileCRC)
 		}
 	}
-	read, err := snapshot.ReadFrom(io.LimitReader(data.Reader(), int64(end)))
-	if err != nil {
-		return err
+	if parseErr != nil {
+		return parseErr
 	}
 	if read != int64(end) {
 		return fmt.Errorf("snapshot %d has trailing bytes after the last segment record", snapshot.epoch)
@@ -626,6 +645,9 @@ func (s *Writer) loadSnapshotSegments(snapshot *Snapshot) error {
 		if err != nil {
 			return fmt.Errorf("error opening segment %d: %w", segSnapshot.id, err)
 		}
+		if err := validateSnapshotDeleted(segSnapshot); err != nil {
+			return err
+		}
 
 		snapshot.offsets = append(snapshot.offsets, running)
 		running += segSnapshot.segment.Count()
@@ -634,18 +656,40 @@ func (s *Writer) loadSnapshotSegments(snapshot *Snapshot) error {
 	return nil
 }
 
+func validateSnapshotDeleted(segSnapshot *segmentSnapshot) error {
+	if segSnapshot.deleted == nil {
+		return nil
+	}
+	if err := segSnapshot.deleted.Validate(); err != nil {
+		return fmt.Errorf("error validating deleted bitmap for segment %d: %w", segSnapshot.id, err)
+	}
+	if !segSnapshot.deleted.IsEmpty() && uint64(segSnapshot.deleted.Maximum()) >= segSnapshot.segment.Count() {
+		return fmt.Errorf("deleted document %d out of bounds for segment %d (count %d)",
+			segSnapshot.deleted.Maximum(), segSnapshot.id, segSnapshot.segment.Count())
+	}
+	return nil
+}
+
+func validateSegmentData(validate bool, id uint64, data *segment.Data, plugin *SegmentPlugin) error {
+	if !validate || plugin.Validate == nil {
+		return nil
+	}
+	if err := plugin.Validate(data); err != nil {
+		return fmt.Errorf("error validating segment %d: %w", id, err)
+	}
+	return nil
+}
+
 func (s *Writer) loadSegment(id uint64, plugin *SegmentPlugin) (*segmentWrapper, error) {
 	data, closer, err := s.directory.Load(ItemKindSegment, id)
 	if err != nil {
 		return nil, fmt.Errorf("error loading segment %d from directory: %w", id, err)
 	}
-	if s.config.ValidateSegmentCRC && plugin.Validate != nil {
-		if err := plugin.Validate(data); err != nil {
-			if closer != nil {
-				err = errors.Join(err, closer.Close())
-			}
-			return nil, fmt.Errorf("error validating segment %d: %w", id, err)
+	if err := validateSegmentData(s.config.ValidateSegmentCRC, id, data, plugin); err != nil {
+		if closer != nil {
+			err = errors.Join(err, closer.Close())
 		}
+		return nil, err
 	}
 	seg, err := plugin.Load(data)
 	if err != nil {

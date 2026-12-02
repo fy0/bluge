@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/fy0/bluge/segment"
 )
 
@@ -164,4 +166,16 @@ func TestLoadSegmentValidationHook(t *testing.T) {
 	if _, err := writer.loadSegment(id, plugin); !errors.Is(err, validateErr) || !closed {
 		t.Fatalf("validation failure must be wrapped and release the data: closed=%t, err=%v", closed, err)
 	}
+	deleted := roaring.BitmapOf(2)
+	seg := &segmentSnapshot{id: id, deleted: deleted, segment: &segmentWrapper{Segment: &stubCountSegment{count: 2}}}
+	if err := validateSnapshotDeleted(seg); err == nil {
+		t.Fatal("accepted out-of-bounds deleted document ID")
+	}
 }
+
+type stubCountSegment struct {
+	segment.Segment
+	count uint64
+}
+
+func (s *stubCountSegment) Count() uint64 { return s.count }

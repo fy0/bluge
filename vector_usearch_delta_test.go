@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"maps"
 	"math"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/fy0/bluge/index"
+	"github.com/fy0/bluge/segment"
 )
 
 const deltaTestField = "embedding"
@@ -193,7 +195,7 @@ func TestUSearchDeltaAutoCheckpoint(t *testing.T) {
 	frameSize := usearchDeltaFrameSize([]VectorChange{deltaTestOp("one", deltaTestField, 1)})
 	for name, options := range map[string]USearchVectorOptions{
 		"ops":   {CheckpointMaxDeltaOps: 2},
-		"bytes": {CheckpointMaxDeltaBytes: int64(len(usearchDeltaHeader)) + 2*(frameSize+17)},
+		"bytes": {CheckpointMaxDeltaBytes: int64(len(usearchDeltaHeader)) + 2*(frameSize+usearchDeltaFrameHead+usearchDeltaSeqSize)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			config, backend := deltaTestConfig(t, options)
@@ -413,7 +415,11 @@ func TestUSearchDeltaCorruptionNeverLooksLikeTornTail(t *testing.T) {
 		want   string
 	}{
 		{"crc", func(frame []byte) { frame[len(frame)-1] ^= 1 }, "CRC32"},
-		{"oversized payload", func(frame []byte) { binary.LittleEndian.PutUint32(frame[1:5], maxVectorBlobSize+1) }, "oversized"},
+		{"corrupt length", func(frame []byte) { binary.LittleEndian.PutUint32(frame[1:5], 1<<20) }, "header CRC32"},
+		{"oversized payload", func(frame []byte) {
+			binary.LittleEndian.PutUint32(frame[1:5], maxVectorBlobSize+1)
+			binary.LittleEndian.PutUint32(frame[5:9], crc32.ChecksumIEEE(frame[:5]))
+		}, "oversized"},
 		{"invalid dimensions", func(frame []byte) {
 			binary.LittleEndian.PutUint32(frame[len(frame)-8:], math.MaxUint32)
 			sealUsearchDeltaFrame(frame, deltaRecordCommitted)
@@ -460,6 +466,7 @@ func TestUSearchDeltaReplayStateMachine(t *testing.T) {
 		last   uint64
 	}{
 		{"skips checkpointed records", [][]byte{deltaTestFrame(deltaRecordCommitted, 1, one), prepare, commit[:]}, 2},
+		{"chunked prepare", [][]byte{prepare, deltaTestFrame(deltaRecordPrepare, 2, deltaTestOp("two", deltaTestField, 2)), commit[:]}, 2},
 		{"abort permits reuse", [][]byte{prepare, abort[:], prepare, commit[:]}, 2},
 		{"unmatched marker", [][]byte{prepare, wrongCommit[:]}, 0},
 		{"second prepare", [][]byte{prepare, deltaTestFrame(deltaRecordPrepare, 3, one)}, 0},
@@ -729,5 +736,36 @@ func TestUSearchDeltaConcurrentBatchReaderSearchAndCheckpoint(t *testing.T) {
 		}()
 	}
 	workers.Wait()
+	deltaMust(t, writer.Close())
+	if _, err := writer.Reader(); !errors.Is(err, segment.ErrClosed) {
+		t.Fatalf("closed writer Reader: got %v, want ErrClosed", err)
+	}
+}
+
+func TestUSearchDeltaReviewRegressions(t *testing.T) {
+	config, backend := deltaTestConfig(t, USearchVectorOptions{})
+	writer := deltaTestOpenWriter(t, config)
+	deltaMust(t, writer.Insert(deltaTestDoc("seed", 1, 0)))
+
+	// Online validation must reject mismatched dimensions even if a later op for the same ID would overwrite it.
+	badBatch := NewBatch()
+	badBatch.Insert(deltaTestDoc("dup", 1, 2, 3))
+	badBatch.Insert(deltaTestDoc("dup", 1, 0))
+	if err := writer.Batch(badBatch); !errors.Is(err, ErrVectorInvalidDimension) {
+		t.Fatalf("expected ErrVectorInvalidDimension before folding, got %v", err)
+	}
+
+	// Uncertain text persistence must leave Prepare intact and stop subsequent vector writes.
+	u := deltaTestSidecar(writer)
+	path := usearchDeltaPath(backend.root, 0)
+	before := deltaTestFile(t, path)
+	uncertain := fmt.Errorf("%w: disk full", index.ErrBatchPersistUncertain)
+	err := u.applyVectorBatch([]VectorChange{deltaTestOp("later", deltaTestField, 0, 1)}, func() error { return uncertain })
+	if !errors.Is(err, index.ErrBatchPersistUncertain) || u.brokenErr == nil {
+		t.Fatalf("expected broken sidecar on uncertain persist, got %v", err)
+	}
+	if len(deltaTestFile(t, path)) <= len(before) {
+		t.Fatal("uncertain persist truncated the Prepare record")
+	}
 	deltaMust(t, writer.Close())
 }

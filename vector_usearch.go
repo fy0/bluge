@@ -747,6 +747,10 @@ func readUsearchManifest(root string) (usearchManifest, error) {
 	if err != nil {
 		return usearchManifest{}, err
 	}
+	return decodeUsearchManifest(data)
+}
+
+func decodeUsearchManifest(data []byte) (usearchManifest, error) {
 	var manifest usearchManifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return usearchManifest{}, fmt.Errorf("decode usearch manifest: %w", err)
@@ -755,21 +759,6 @@ func readUsearchManifest(root string) (usearchManifest, error) {
 		return usearchManifest{}, fmt.Errorf("unsupported usearch manifest version %d", manifest.Version)
 	}
 	return manifest, nil
-}
-
-func readUsearchGeneration(root string) (uint64, error) {
-	data, err := os.ReadFile(usearchManifestPath(root))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	var head struct {
-		Generation uint64 `json:"generation"`
-	}
-	err = json.Unmarshal(data, &head)
-	return head.Generation, err
 }
 
 func writeUsearchManifest(root string, manifest usearchManifest) error {

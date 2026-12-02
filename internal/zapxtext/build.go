@@ -20,6 +20,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 
 	index "github.com/blevesearch/bleve_index_api"
 )
@@ -159,6 +160,7 @@ func InitSegmentBase(mem []byte, memCRC uint32, chunkMode uint32, numDocs uint64
 		sectionsIndexOffset: sectionsIndexOffset,
 		fieldDvReaders:      make([][]*docValueReader, len(segmentSections)),
 		invIndexCache:       newInvertedIndexCache(),
+		validatedPostings:   &sync.Map{},
 		fieldsMap:           make(map[string]uint16),
 		fieldsOptions:       make(map[string]index.FieldIndexingOptions),
 		fieldsInv:           make([]string, 0),

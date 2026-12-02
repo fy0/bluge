@@ -12,6 +12,7 @@ import (
 	"errors"
 	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/fy0/bluge/index"
 	"github.com/fy0/bluge/segment"
@@ -161,6 +162,7 @@ type vectorCoordinator interface {
 
 type vectorState struct {
 	mu       sync.Mutex
+	closed   atomic.Bool
 	fields   map[string]VectorFieldSpec
 	config   Config
 	index    VectorIndex
@@ -314,6 +316,9 @@ func (v *vectorState) write(batch *index.Batch, commit func() error, deferred bo
 		v.mu.Lock()
 		defer v.mu.Unlock()
 	}
+	if v.closed.Load() {
+		return segment.ErrClosed
+	}
 	changes, err := v.changes(batch)
 	if err != nil {
 		return err
@@ -359,13 +364,18 @@ func (v *vectorState) reader(writer *index.Writer) (*index.Snapshot, VectorIndex
 		v.mu.Lock()
 		defer v.mu.Unlock()
 	}
+	if v.closed.Load() {
+		return nil, nil, segment.ErrClosed
+	}
 	text, err := writer.Reader()
 	if err != nil {
 		return nil, nil, err
 	}
 	vector, err := v.snapshot(text)
 	if err != nil {
-		_ = text.Close()
+		if text != nil {
+			_ = text.Close()
+		}
 		return nil, nil, err
 	}
 	return text, vector, nil
@@ -374,6 +384,9 @@ func (v *vectorState) reader(writer *index.Writer) (*index.Snapshot, VectorIndex
 func (v *vectorState) checkpoint() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.closed.Load() {
+		return segment.ErrClosed
+	}
 	if checkpointer, ok := v.index.(VectorCheckpointer); ok {
 		return checkpointer.Checkpoint()
 	}
@@ -383,5 +396,6 @@ func (v *vectorState) checkpoint() error {
 func (v *vectorState) close() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.closed.Store(true)
 	return closeVectorIndex(v.index)
 }

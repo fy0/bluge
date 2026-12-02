@@ -15,6 +15,8 @@
 package index
 
 import (
+	"errors"
+	"os"
 	"sync"
 	"time"
 )
@@ -187,7 +189,7 @@ func (p *KeepNLatestDeletionPolicy) cleanupSegments(dir Directory) {
 }
 
 func (p *KeepNLatestDeletionPolicy) removePendingItem(dir Directory, pending map[uint64]pendingDeletion, kind string, id uint64) bool {
-	if err := dir.Remove(kind, id); err != nil {
+	if err := dir.Remove(kind, id); err != nil && !errors.Is(err, os.ErrNotExist) {
 		p.lastRemoveError = err.Error()
 		item := pending[id]
 		item.size = 0

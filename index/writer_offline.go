@@ -15,6 +15,7 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -69,9 +70,13 @@ func OpenOfflineWriterWithMergeMax(config Config, maxSegmentsToMerge int) (write
 	if err != nil {
 		return nil, fmt.Errorf("error setting up directory: %w", err)
 	}
+	if err = writer.directory.Lock(); err != nil {
+		return nil, fmt.Errorf("error locking directory: %w", err)
+	}
 
 	writer.segPlugin, err = loadSegmentPlugin(config.supportedSegmentPlugins, config.SegmentType, config.SegmentVersion)
 	if err != nil {
+		_ = writer.directory.Unlock()
 		return nil, fmt.Errorf("error loading segment plugin: %v", err)
 	}
 
@@ -236,6 +241,10 @@ func (s *WriterOffline) mergeSegments(mergeIDs []uint64, newID uint64) error {
 		if closer != nil {
 			closers = append(closers, closer)
 		}
+		if err := validateSegmentData(s.config.ValidateSegmentCRC, mergeID, data, s.segPlugin); err != nil {
+			_ = closeOpenedSegs()
+			return err
+		}
 		seg, err := s.segPlugin.Load(data)
 		if err != nil {
 			_ = closeOpenedSegs()
@@ -261,7 +270,21 @@ func (s *WriterOffline) mergeSegments(mergeIDs []uint64, newID uint64) error {
 	return nil
 }
 
-func (s *WriterOffline) Close() error {
+// Abort stops accepting batches, waits for in-flight segment builds to finish,
+// and releases the directory lock without publishing a snapshot.
+func (s *WriterOffline) Abort() error {
+	s.m.Lock()
+	if s.closed {
+		s.m.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.m.Unlock()
+	s.builds.Wait()
+	return s.directory.Unlock()
+}
+
+func (s *WriterOffline) Close() (err error) {
 	s.m.Lock()
 	if s.closed {
 		s.m.Unlock()
@@ -269,6 +292,7 @@ func (s *WriterOffline) Close() error {
 	}
 	s.closed = true
 	s.m.Unlock()
+	defer func() { err = errors.Join(err, s.directory.Unlock()) }()
 
 	s.builds.Wait()
 
@@ -286,8 +310,7 @@ func (s *WriterOffline) Close() error {
 	s.m.Unlock()
 
 	// perform all the merging into one segment
-	err := s.doMerge()
-	if err != nil {
+	if err := s.doMerge(); err != nil {
 		return fmt.Errorf("error while merging: %w", err)
 	}
 
@@ -296,18 +319,19 @@ func (s *WriterOffline) Close() error {
 	if err != nil {
 		return fmt.Errorf("error loading segment from directory: %w", err)
 	}
-	finalSeg, err := s.segPlugin.Load(data)
-	if err != nil {
-		if closer != nil {
-			_ = closer.Close()
-		}
-		return fmt.Errorf("error loading segment: %w", err)
-	}
 	closeFinal := func() error {
 		if closer == nil {
 			return nil
 		}
 		return closer.Close()
+	}
+	if err := validateSegmentData(s.config.ValidateSegmentCRC, s.segIDs[0], data, s.segPlugin); err != nil {
+		return errors.Join(err, closeFinal())
+	}
+	finalSeg, err := s.segPlugin.Load(data)
+	if err != nil {
+		_ = closeFinal()
+		return fmt.Errorf("error loading segment: %w", err)
 	}
 
 	// fake snapshot referencing this segment

@@ -261,14 +261,8 @@ func (rv *PostingsList) read(postingsOffset uint64, d *Dictionary) error {
 	if err != nil {
 		return fmt.Errorf("error loading roaring bitmap: %v", err)
 	}
-	if !validPostingRuns(roaringBytes) {
-		return fmt.Errorf("invalid postings bitmap run encoding")
-	}
-	if err := rv.postings.Validate(); err != nil {
-		return fmt.Errorf("invalid postings bitmap: %w", err)
-	}
-	if !rv.postings.IsEmpty() && uint64(rv.postings.Maximum()) >= d.sb.numDocs {
-		return fmt.Errorf("postings bitmap document out of bounds")
+	if err := d.sb.validatePostingBitmap(postingsOffset, roaringBytes, rv.postings); err != nil {
+		return err
 	}
 
 	chunkSize, err := getChunkSize(d.sb.chunkMode,
@@ -279,6 +273,27 @@ func (rv *PostingsList) read(postingsOffset uint64, d *Dictionary) error {
 
 	rv.chunkSize = uint32(chunkSize)
 
+	return nil
+}
+
+func (sb *SegmentBase) validatePostingBitmap(offset uint64, roaringBytes []byte, bm *roaring.Bitmap) error {
+	if sb.validatedPostings != nil {
+		if _, ok := sb.validatedPostings.Load(offset); ok {
+			return nil
+		}
+	}
+	if !validPostingRuns(roaringBytes) {
+		return fmt.Errorf("invalid postings bitmap run encoding")
+	}
+	if err := bm.Validate(); err != nil {
+		return fmt.Errorf("invalid postings bitmap: %w", err)
+	}
+	if !bm.IsEmpty() && uint64(bm.Maximum()) >= sb.numDocs {
+		return fmt.Errorf("postings bitmap document out of bounds")
+	}
+	if sb.validatedPostings != nil {
+		sb.validatedPostings.Store(offset, struct{}{})
+	}
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"sync"
 	"testing"
@@ -172,6 +173,14 @@ func TestKeepNLatestDeletionBacklog(t *testing.T) {
 		PendingSegments: 1, PendingBytes: 70, OldestPendingAge: time.Second, LastRemoveError: segmentErr.Error(),
 	})
 	delete(dir.failures, retained)
+	if err := policy.Cleanup(dir); err != nil {
+		t.Fatal(err)
+	}
+	assertDeletionBacklog(t, policy.Backlog(), DeletionBacklog{})
+
+	// Missing files on disk must be treated as already removed rather than stuck forever.
+	dir.failures[orphan] = os.ErrNotExist
+	policy.TrackSegmentFiles([]uint64{orphan.id})
 	if err := policy.Cleanup(dir); err != nil {
 		t.Fatal(err)
 	}

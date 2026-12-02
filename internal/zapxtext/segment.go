@@ -81,7 +81,8 @@ type SegmentBase struct {
 	fieldDvNames        []string            // field names cached in fieldDvReaders
 	size                int
 
-	invIndexCache *invertedIndexCache
+	invIndexCache     *invertedIndexCache
+	validatedPostings *sync.Map
 }
 
 func (sb *SegmentBase) FormatVersion() uint32 {
