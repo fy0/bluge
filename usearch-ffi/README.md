@@ -38,11 +38,9 @@ serialized graph or vector data. The caller must keep the bytes valid and
 unchanged until after destroying the view. There is no path-based view entry
 point; Collection supplies its own read-only file mapping.
 
-USearch 2.26.0 compaction changes graph slot positions without refreshing the
-live key lookup and free-slot queue. The adapter therefore reloads its native
-serialization after compaction before returning. This preserves key/vector
-identity during subsequent updates. The extra in-memory serialization affects
-update latency and peak memory, not the on-disk format.
+USearch 2.26.6 reindexes its live key lookup and free-slot queue directly inside
+`compact()`, so `bluge_usearch_index_compact` compacts in place without an extra
+in-memory serialization reload.
 
 ## Loading from Go
 
@@ -119,5 +117,5 @@ The native adapter and its dependencies retain independent compatibility
 identifiers inside `manifest.json`. `Cargo.toml` versions the adapter,
 `Cargo.lock` pins the exact USearch dependency compiled into an artifact, and
 `bluge_usearch_abi_version` identifies the C contract. The current release uses
-adapter 0.1.0, USearch 2.26.0, and ABI 5. Any other ABI version is rejected
+adapter 0.1.0, USearch 2.26.6, and ABI 5. Any other ABI version is rejected
 before opening an index.

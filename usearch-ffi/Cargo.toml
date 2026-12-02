@@ -17,4 +17,4 @@ simd = ["usearch/numkong"]
 [dependencies]
 # NumKong packages scalar and architecture-specific kernels in the same native
 # library and selects among them at runtime. We do not publish per-ISA variants.
-usearch = { version = "2.26.0", default-features = false }
+usearch = { version = "2.26.6", default-features = false }

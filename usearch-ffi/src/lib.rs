@@ -216,6 +216,20 @@ mod tests {
                 index.add(key, &value(key, round)).unwrap();
                 revisions[key as usize] = round;
             }
+            assert_eq!(index.size(), 1000);
+            for key in 1..=1000 {
+                let mut actual = vec![0f32; 32];
+                assert_eq!(
+                    index.get(key, &mut actual).unwrap(),
+                    1,
+                    "missing key {key} before reload"
+                );
+                assert_eq!(
+                    actual,
+                    value(key, revisions[key as usize]),
+                    "wrong vector for key {key} before reload"
+                );
+            }
             let mut bytes = vec![0; index.serialized_length()];
             index.save_to_buffer(&mut bytes).unwrap();
             index.load_from_buffer(&bytes).unwrap();
@@ -682,18 +696,7 @@ pub unsafe extern "C" fn bluge_usearch_index_remove_batch(
 #[unsafe(no_mangle)]
 pub extern "C" fn bluge_usearch_index_compact(handle: *mut IndexHandle) -> i32 {
     mutation_status(handle, |handle| {
-        handle.index.compact().map_err(|error| error.to_string())?;
-        // USearch 2.26 reorders slots without rebuilding its key lookup and
-        // free-slot queue. Reload before any subsequent lookup or mutation.
-        let mut bytes = vec![0; handle.index.serialized_length()];
-        handle
-            .index
-            .save_to_buffer(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        handle
-            .index
-            .load_from_buffer(&bytes)
-            .map_err(|error| error.to_string())
+        handle.index.compact().map_err(|error| error.to_string())
     })
 }
 
