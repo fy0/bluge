@@ -90,7 +90,7 @@ func (s embeddedUSearchSegment) nativeCandidates(query []float32, k int,
 	if allowedKeys == nil {
 		keys, distances, err = s.searchLive(query, k)
 	} else {
-		keys, distances, err = searchUSearch(s.api, s.handle, query, k, allowedKeys)
+		keys, distances, err = s.searchAllowedKeys(query, k, allowedKeys)
 	}
 	if err != nil {
 		return nil, err
@@ -111,6 +111,43 @@ func (s embeddedUSearchSegment) nativeCandidates(query []float32, k int,
 		})
 	}
 	return candidates, nil
+}
+
+func (s embeddedUSearchSegment) searchAllowedKeys(query []float32, k int,
+	allowedKeys []uint64) ([]uint64, []float32, error) {
+	count := len(s.payload.DocIDs)
+	switch {
+	case len(allowedKeys) == 0:
+		return nil, nil, nil
+	case len(allowedKeys) <= count/2:
+		return searchUSearch(s.api, s.handle, query, k, allowedKeys)
+	}
+	excluded := complementSegmentKeys(count, allowedKeys)
+	if len(excluded) == 0 {
+		return searchUSearch(s.api, s.handle, query, k, nil)
+	}
+	return searchUSearchExcluded(s.api, s.handle, query, k, excluded)
+}
+
+func complementSegmentKeys(count int, included []uint64) []uint64 {
+	var excluded []uint64
+	if remaining := count - len(included); remaining > 0 {
+		excluded = make([]uint64, 0, remaining)
+	}
+	next := uint64(1)
+	for _, key := range included {
+		if key < next {
+			continue
+		}
+		for ; next < key; next++ {
+			excluded = append(excluded, next)
+		}
+		next = key + 1
+	}
+	for ; next <= uint64(count); next++ {
+		excluded = append(excluded, next)
+	}
+	return excluded
 }
 
 func (s embeddedUSearchSegment) searchLive(query []float32, k int) ([]uint64, []float32, error) {

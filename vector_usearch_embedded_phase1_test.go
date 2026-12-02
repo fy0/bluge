@@ -632,3 +632,49 @@ func phase1RunConcurrentSearches(t *testing.T, reader *embeddedUSearchVectorInde
 	}
 	wg.Wait()
 }
+
+func TestEmbeddedSearchAllowedKeysInversion(t *testing.T) {
+	if got := complementSegmentKeys(4, []uint64{1, 2, 3, 4}); len(got) != 0 {
+		t.Fatalf("full complement = %v, want empty", got)
+	}
+	if got := complementSegmentKeys(5, []uint64{2, 2, 4}); !slices.Equal(got, []uint64{1, 3, 5}) {
+		t.Fatalf("sparse complement = %v, want [1 3 5]", got)
+	}
+	if got := complementSegmentKeys(3, nil); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("empty complement = %v, want [1 2 3]", got)
+	}
+
+	backend := NewEmbeddedUSearchVectorBackend().WithLibraryPath(embeddedTestLibrary(t)).WithFlatThreshold(4)
+	native := phase1Build(t, backend, 0, 16, 8)
+	// Clean segment: 100% match -> unfiltered fast path; 75% match -> excluded blacklist.
+	cleanCfg := phase1WritePayloads(t, backend, []segment.VectorPayload{native})
+	cleanReader := phase1Open(t, backend, cleanCfg)
+	allDocs := make([]uint64, 16)
+	for i := range allDocs {
+		allDocs[i] = uint64(i)
+	}
+	query := phase1Vector(15, 8)
+	phase1AssertSearch(t, cleanReader, query, 3, allDocs, nil, []VectorHit{
+		phase1NumberedHit(15, 0), phase1NumberedHit(14, -1), phase1NumberedHit(13, -4),
+	})
+	highSelectivity := make([]uint64, 0, 12)
+	for i := uint64(0); i < 16; i++ {
+		if i != 15 && i != 14 && i != 0 && i != 1 {
+			highSelectivity = append(highSelectivity, i)
+		}
+	}
+	phase1AssertSearch(t, cleanReader, query, 3, highSelectivity, nil, []VectorHit{
+		phase1NumberedHit(13, -4), phase1NumberedHit(12, -9), phase1NumberedHit(11, -16),
+	})
+
+	// Segment with deletions: deleted doc 13 must stay excluded even under >50% filter inversion.
+	delCfg := phase1WritePayloads(t, backend, []segment.VectorPayload{native}, phase1ID(13))
+	delReader := phase1Open(t, backend, delCfg)
+	phase1AssertSearch(t, delReader, query, 3, highSelectivity, nil, []VectorHit{
+		phase1NumberedHit(12, -9), phase1NumberedHit(11, -16), phase1NumberedHit(10, -25),
+	})
+	// Passing all doc numbers when doc 13 is deleted must invert to excluding [14] (1-based key of doc 13).
+	phase1AssertSearch(t, delReader, query, 3, allDocs, nil, []VectorHit{
+		phase1NumberedHit(15, 0), phase1NumberedHit(14, -1), phase1NumberedHit(12, -9),
+	})
+}
