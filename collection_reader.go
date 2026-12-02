@@ -215,21 +215,6 @@ func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (*R
 	if err != nil {
 		return nil, err
 	}
-	var allowed map[Identifier]struct{}
-	for id, revision := range m.Revisions {
-		if r.revisions[id] != revision {
-			allowed = make(map[Identifier]struct{}, len(m.Revisions))
-			break
-		}
-	}
-	// nil means every stored vector is current, so native search needs no filter.
-	if allowed != nil {
-		for id, revision := range m.Revisions {
-			if r.revisions[id] == revision {
-				allowed[id] = struct{}{}
-			}
-		}
-	}
 	var raw VectorIndex
 	if m.Generation != 0 {
 		raw, err = openCollectionVectors(r.config, r.spaces[spaceID], m, "")
@@ -237,9 +222,39 @@ func (r *CollectionReader) vectorReader(ctx context.Context, spaceID string) (*R
 			return nil, err
 		}
 	}
-	view := r.text.vectorView(&collectionVectorView{spec: m.Spec, raw: raw, allowed: allowed})
+	allowed, excluded := collectionRevisionFilter(m.Revisions, r.revisions)
+	view := r.text.vectorView(&collectionVectorView{spec: m.Spec, raw: raw, allowed: allowed, excluded: excluded})
 	r.views[spaceID] = view
 	return view, nil
+}
+
+func collectionRevisionFilter(stored, current map[Identifier]string) (allowed, excluded map[Identifier]struct{}) {
+	stale := 0
+	for id, revision := range stored {
+		if current[id] != revision {
+			stale++
+		}
+	}
+	if stale == 0 {
+		return nil, nil
+	}
+	live := len(stored) - stale
+	if stale < live {
+		excluded = make(map[Identifier]struct{}, stale)
+		for id, revision := range stored {
+			if current[id] != revision {
+				excluded[id] = struct{}{}
+			}
+		}
+		return nil, excluded
+	}
+	allowed = make(map[Identifier]struct{}, live)
+	for id, revision := range stored {
+		if current[id] == revision {
+			allowed[id] = struct{}{}
+		}
+	}
+	return allowed, nil
 }
 
 func (r *CollectionReader) vectorMetadata(ctx context.Context, spaceID string) (*collectionVectorMetadata, error) {
@@ -366,9 +381,14 @@ func collectionContextError(ctx context.Context) error {
 }
 
 type collectionVectorView struct {
-	spec    VectorSpaceSpec
-	raw     VectorIndex
-	allowed map[Identifier]struct{}
+	spec     VectorSpaceSpec
+	raw      VectorIndex
+	allowed  map[Identifier]struct{}
+	excluded map[Identifier]struct{}
+}
+
+type vectorExclusionSearcher interface {
+	searchVectorExcluded(field string, query []float32, k int, excluded map[Identifier]struct{}) ([]VectorHit, error)
 }
 
 func (v *collectionVectorView) Close() error { return closeVectorIndex(v.raw) }
@@ -393,22 +413,32 @@ func (v *collectionVectorView) searchVectorCandidates(field string, query []floa
 	if field != v.spec.Field {
 		return nil, ErrVectorFieldNotFound
 	}
-	allowed := v.allowed
-	if allowed == nil {
-		allowed = candidates
-	} else if candidates != nil {
-		allowed = make(map[Identifier]struct{})
-		for id := range candidates {
-			if _, ok := v.allowed[id]; ok {
-				allowed[id] = struct{}{}
-			}
-		}
-	}
 	if v.raw == nil {
 		if len(query) != v.spec.Dims {
 			return nil, ErrVectorInvalidDimension
 		}
 		return []VectorHit{}, nil
 	}
-	return searchVectorCandidates(v.raw, field, query, k, allowed)
+	if v.excluded != nil && candidates == nil {
+		return v.raw.(vectorExclusionSearcher).searchVectorExcluded(field, query, k, v.excluded)
+	}
+	return searchVectorCandidates(v.raw, field, query, k, v.liveCandidates(candidates))
+}
+
+func (v *collectionVectorView) liveCandidates(candidates map[Identifier]struct{}) map[Identifier]struct{} {
+	if candidates == nil {
+		return v.allowed
+	}
+	if v.allowed == nil && v.excluded == nil {
+		return candidates
+	}
+	allowed := make(map[Identifier]struct{})
+	for id := range candidates {
+		_, live := v.allowed[id]
+		_, stale := v.excluded[id]
+		if (v.allowed == nil || live) && !stale {
+			allowed[id] = struct{}{}
+		}
+	}
+	return allowed
 }

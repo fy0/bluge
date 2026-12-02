@@ -22,6 +22,8 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/blevesearch/mmap-go"
+
 	"github.com/fy0/bluge/internal/fsatomic"
 )
 
@@ -32,9 +34,20 @@ const (
 	usearchCompactAction   = "compact"
 )
 
+// VectorQuantization selects the native storage type for newly created indexes.
+type VectorQuantization string
+
+const (
+	VectorQuantizationF32  VectorQuantization = "f32"
+	VectorQuantizationF16  VectorQuantization = "f16"
+	VectorQuantizationBF16 VectorQuantization = "bf16"
+	VectorQuantizationI8   VectorQuantization = "i8"
+)
+
 // USearchVectorOptions controls HNSW construction and sidecar maintenance.
 // Zero values use the USearch defaults selected by this adapter.
 type USearchVectorOptions struct {
+	Quantization            VectorQuantization
 	Connectivity            int
 	ExpansionAdd            int
 	ExpansionSearch         int
@@ -50,6 +63,7 @@ type USearchHardwareInfo struct {
 
 func defaultUSearchVectorOptions() USearchVectorOptions {
 	return USearchVectorOptions{
+		Quantization:            VectorQuantizationF32,
 		Connectivity:            16,
 		ExpansionAdd:            128,
 		ExpansionSearch:         64,
@@ -61,6 +75,12 @@ func defaultUSearchVectorOptions() USearchVectorOptions {
 
 func (o USearchVectorOptions) normalized() (USearchVectorOptions, error) {
 	defaults := defaultUSearchVectorOptions()
+	if o.Quantization == "" {
+		o.Quantization = defaults.Quantization
+	}
+	if usearchQuantization(o.Quantization) == 0 {
+		return USearchVectorOptions{}, fmt.Errorf("unsupported usearch quantization %q", o.Quantization)
+	}
 	if o.Connectivity == 0 {
 		o.Connectivity = defaults.Connectivity
 	}
@@ -222,9 +242,10 @@ func (b *usearchBatchAdder) Flush() error {
 }
 
 type usearchNativeAPI interface {
-	create(dimensions uintptr, metric uint32, connectivity, expansionAdd, expansionSearch uintptr) unsafe.Pointer
+	create(dimensions uintptr, metric, quantization uint32, connectivity, expansionAdd, expansionSearch uintptr) unsafe.Pointer
 	open(path string) unsafe.Pointer
-	openBuffer(data []byte) unsafe.Pointer
+	// The caller keeps data alive and unchanged until destroy returns.
+	viewBuffer(data []byte) unsafe.Pointer
 	destroy(handle unsafe.Pointer)
 	dimensions(handle unsafe.Pointer) int
 	size(handle unsafe.Pointer) int
@@ -240,6 +261,8 @@ type usearchNativeAPI interface {
 	save(handle unsafe.Pointer, path string) int32
 	search(handle unsafe.Pointer, query []float32, count int, keys []uint64, distances []float32) (int32, int)
 	searchFiltered(handle unsafe.Pointer, query []float32, count int, allowedKeys, keys []uint64,
+		distances []float32) (int32, int)
+	searchExcluded(handle unsafe.Pointer, query []float32, count int, excludedKeys, keys []uint64,
 		distances []float32) (int32, int)
 	errorMessage(handle unsafe.Pointer) string
 }
@@ -266,6 +289,7 @@ type usearchVectorIndex struct {
 
 	deltaEnabled        bool
 	readOnly            bool
+	mappedViews         []usearchMappedView
 	deltaFile           *os.File
 	deltaSeq            uint64
 	deltaOps            int
@@ -273,6 +297,16 @@ type usearchVectorIndex struct {
 	removedSinceCompact map[string]int
 	pendingRecovery     *usearchPendingBatch
 	brokenErr           error
+}
+
+type usearchMappedView struct {
+	mm   mmap.MMap
+	file *os.File
+}
+
+func (v *usearchMappedView) close() error {
+	err := v.mm.Unmap()
+	return errors.Join(err, v.file.Close())
 }
 
 func newUsearchManifest() usearchManifest {
@@ -333,7 +367,12 @@ func (u *usearchVectorIndex) Close() error {
 	}
 	u.closed = true
 	u.destroyLocked()
-	return u.closeDelta()
+	var err error
+	for i := range u.mappedViews {
+		err = errors.Join(err, u.mappedViews[i].close())
+	}
+	u.mappedViews = nil
+	return errors.Join(err, u.closeDelta())
 }
 
 func (u *usearchVectorIndex) destroyLocked() {
@@ -498,7 +537,7 @@ func (u *usearchVectorIndex) applyFieldChanges(field string, batch *usearchField
 	handle := u.indices[field]
 	spec := u.manifest.Fields[field]
 	if handle == nil {
-		handle = u.api.create(uintptr(spec.Dims), usearchMetric(spec.Similarity),
+		handle = u.api.create(uintptr(spec.Dims), usearchMetric(spec.Similarity), usearchQuantization(u.options.Quantization),
 			uintptr(u.options.Connectivity), uintptr(u.options.ExpansionAdd), uintptr(u.options.ExpansionSearch))
 		if handle == nil {
 			return fmt.Errorf("create usearch field %q failed", field)
@@ -590,6 +629,21 @@ func usearchMetric(similarity VectorSimilarity) uint32 {
 	}
 }
 
+func usearchQuantization(quantization VectorQuantization) uint32 {
+	switch quantization {
+	case VectorQuantizationF32:
+		return 1
+	case VectorQuantizationF16:
+		return 2
+	case VectorQuantizationBF16:
+		return 3
+	case VectorQuantizationI8:
+		return 4
+	default:
+		return 0
+	}
+}
+
 func (u *usearchVectorIndex) Search(field string, query []float32, k int, filter Query) ([]VectorHit, error) {
 	if filter != nil {
 		return nil, ErrVectorFilterUnsupported
@@ -607,6 +661,16 @@ func (u *usearchVectorIndex) SearchCandidates(field string, query []float32, k i
 
 func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float32, k int,
 	allowed map[Identifier]struct{}) ([]VectorHit, error) {
+	return u.searchVectorKeys(field, query, k, allowed, nil)
+}
+
+func (u *usearchVectorIndex) searchVectorExcluded(field string, query []float32, k int,
+	excluded map[Identifier]struct{}) ([]VectorHit, error) {
+	return u.searchVectorKeys(field, query, k, nil, excluded)
+}
+
+func (u *usearchVectorIndex) searchVectorKeys(field string, query []float32, k int,
+	allowed, excluded map[Identifier]struct{}) ([]VectorHit, error) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 	if err := u.checkReadyLocked(); err != nil {
@@ -621,28 +685,40 @@ func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float3
 		return nil, fmt.Errorf("%w: field %q has %d dimensions, got %d",
 			ErrVectorInvalidDimension, field, spec.Dims, len(query))
 	}
-	if allowed != nil && len(allowed) == 0 {
+	allowedKeys := u.sortedNativeKeys(allowed)
+	if allowed != nil && len(allowedKeys) == 0 {
 		return []VectorHit{}, nil
 	}
-
-	var allowedKeys []uint64
-	if allowed != nil {
-		allowedKeys = make([]uint64, 0, len(allowed))
-		for id := range allowed {
-			if key, exists := u.manifest.IDs[string(id)]; exists {
-				allowedKeys = append(allowedKeys, key)
-			}
-		}
-		if len(allowedKeys) == 0 {
-			return []VectorHit{}, nil
-		}
-		slices.Sort(allowedKeys)
+	excludedKeys := u.sortedNativeKeys(excluded)
+	if len(excludedKeys) != 0 && len(excludedKeys) == len(u.manifest.IDs) {
+		return []VectorHit{}, nil
 	}
-
-	keys, distances, err := searchUSearch(u.api, handle, query, k, allowedKeys)
+	search := searchUSearch
+	if len(excludedKeys) != 0 {
+		search, allowedKeys = searchUSearchExcluded, excludedKeys
+	}
+	keys, distances, err := search(u.api, handle, query, k, allowedKeys)
 	if err != nil {
 		return nil, err
 	}
+	return u.vectorHits(spec.Similarity, keys, distances), nil
+}
+
+func (u *usearchVectorIndex) sortedNativeKeys(ids map[Identifier]struct{}) []uint64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	keys := make([]uint64, 0, len(ids))
+	for id := range ids {
+		if key, exists := u.manifest.IDs[string(id)]; exists {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func (u *usearchVectorIndex) vectorHits(similarity VectorSimilarity, keys []uint64, distances []float32) []VectorHit {
 	hits := make([]VectorHit, 0, len(keys))
 	for i := range keys {
 		id, exists := u.reverse[keys[i]]
@@ -651,7 +727,7 @@ func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float3
 		}
 		hits = append(hits, VectorHit{
 			ID:    id,
-			Score: usearchScore(spec.Similarity, float64(distances[i])),
+			Score: usearchScore(similarity, float64(distances[i])),
 		})
 	}
 	slices.SortFunc(hits, func(left, right VectorHit) int {
@@ -660,17 +736,30 @@ func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float3
 		}
 		return cmp.Compare(left.ID, right.ID)
 	})
-	return hits, nil
+	return hits
 }
 
 func searchUSearch(api usearchNativeAPI, handle unsafe.Pointer, query []float32, count int,
 	allowedKeys []uint64) ([]uint64, []float32, error) {
+	return searchUSearchWithKeys(api, handle, query, count, allowedKeys, nil)
+}
+
+func searchUSearchExcluded(api usearchNativeAPI, handle unsafe.Pointer, query []float32, count int,
+	excludedKeys []uint64) ([]uint64, []float32, error) {
+	return searchUSearchWithKeys(api, handle, query, count, nil, excludedKeys)
+}
+
+func searchUSearchWithKeys(api usearchNativeAPI, handle unsafe.Pointer, query []float32, count int,
+	allowedKeys, excludedKeys []uint64) ([]uint64, []float32, error) {
 	keys, distances := make([]uint64, count), make([]float32, count)
 	var status int32
 	var found int
-	if allowedKeys != nil {
+	switch {
+	case len(excludedKeys) != 0:
+		status, found = api.searchExcluded(handle, query, count, excludedKeys, keys, distances)
+	case allowedKeys != nil:
 		status, found = api.searchFiltered(handle, query, count, allowedKeys, keys, distances)
-	} else {
+	default:
 		status, found = api.search(handle, query, count, keys, distances)
 	}
 	if err := usearchNativeStatus(api, handle, status, "search"); err != nil {

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-/* Bluge requires ABI 4. */
+/* Bluge requires ABI 5. */
 uint32_t bluge_usearch_abi_version(void);
 
 /* Returned strings are owned by the DLL and remain valid until unload. */
@@ -23,11 +23,19 @@ enum {
     BLUGE_USEARCH_METRIC_COSINE = 3
 };
 
+enum {
+    BLUGE_USEARCH_QUANTIZATION_F32 = 1,
+    BLUGE_USEARCH_QUANTIZATION_F16 = 2,
+    BLUGE_USEARCH_QUANTIZATION_BF16 = 3,
+    BLUGE_USEARCH_QUANTIZATION_I8 = 4
+};
+
 typedef struct bluge_usearch_index bluge_usearch_index;
 
 bluge_usearch_index *bluge_usearch_index_create(
     size_t dimensions,
     uint32_t metric,
+    uint32_t quantization,
     size_t connectivity,
     size_t expansion_add,
     size_t expansion_search);
@@ -40,7 +48,8 @@ int32_t bluge_usearch_index_save_buffer(
     bluge_usearch_index *handle,
     uint8_t *output,
     size_t capacity);
-bluge_usearch_index *bluge_usearch_index_open_buffer(
+/* The read-only view borrows data, which must stay valid and unchanged until destroy returns. */
+bluge_usearch_index *bluge_usearch_index_view_buffer(
     const uint8_t *data,
     size_t length);
 int32_t bluge_usearch_index_reserve(bluge_usearch_index *handle, size_t capacity);
@@ -90,6 +99,18 @@ int32_t bluge_usearch_index_search_filtered(
     size_t count,
     const uint64_t *allowed_keys,
     size_t allowed_count,
+    uint64_t *out_keys,
+    float *out_distances,
+    size_t *out_count);
+
+/* excluded_keys contains excluded_count ascending, unique keys. Zero means unfiltered search. */
+int32_t bluge_usearch_index_search_excluded(
+    bluge_usearch_index *handle,
+    const float *query,
+    size_t query_len,
+    size_t count,
+    const uint64_t *excluded_keys,
+    size_t excluded_count,
     uint64_t *out_keys,
     float *out_distances,
     size_t *out_count);

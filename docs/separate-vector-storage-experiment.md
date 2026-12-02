@@ -66,7 +66,11 @@ intersect with business filters, including prepared filters.
 
 Set `CollectionConfig.VectorStorage` to `"flat"` for a cgo-free exact-search
 backend. The default `"usearch"` mode loads the native library through
-`LibraryPath` or `BLUGE_USEARCH_LIBRARY_PATH` and requires `ABI_VERSION == 4`.
+`LibraryPath` or `BLUGE_USEARCH_LIBRARY_PATH` and requires `ABI_VERSION == 5`.
+Read-only readers map the generation file and open a zero-copy buffer view.
+New native indexes use `USearchOptions.Quantization` (`f32` by default, or
+`f16`, `bf16`, `i8`). The generation format remains version 3; the native
+header identifies the scalar kind when an existing index is opened.
 The current Collection disk format version is 3.
 
 ## Generation Maintenance

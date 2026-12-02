@@ -16,7 +16,7 @@ import (
 
 const usearchLibraryPathEnv = "BLUGE_USEARCH_LIBRARY_PATH"
 
-const usearchABIVersion = 4
+const usearchABIVersion = 5
 
 // USearch keeps one search context per concurrent call.
 const usearchSearchThreads = 64
@@ -34,9 +34,9 @@ type puregoUSearchAPI struct {
 	abiVersionFunc                  func() uint32
 	hardwareAccelerationCompiledFn  func() string
 	hardwareAccelerationAvailableFn func() string
-	indexCreate                     func(uintptr, uint32, uintptr, uintptr, uintptr) unsafe.Pointer
+	indexCreate                     func(uintptr, uint32, uint32, uintptr, uintptr, uintptr) unsafe.Pointer
 	indexOpen                       func(string) unsafe.Pointer
-	indexOpenBuffer                 func(unsafe.Pointer, uintptr) unsafe.Pointer
+	indexViewBuffer                 func(unsafe.Pointer, uintptr) unsafe.Pointer
 	indexDestroy                    func(unsafe.Pointer)
 	indexDimensions                 func(unsafe.Pointer) uintptr
 	indexSize                       func(unsafe.Pointer) uintptr
@@ -52,12 +52,15 @@ type puregoUSearchAPI struct {
 	indexSave                       func(unsafe.Pointer, string) int32
 	indexSearch                     func(unsafe.Pointer, unsafe.Pointer, uintptr, uintptr,
 		unsafe.Pointer, unsafe.Pointer, *uintptr) int32
-	indexSearchFiltered func(unsafe.Pointer, unsafe.Pointer, uintptr, uintptr,
-		unsafe.Pointer, uintptr, unsafe.Pointer, unsafe.Pointer, *uintptr) int32
-	indexLastError func(unsafe.Pointer, unsafe.Pointer, uintptr) uintptr
+	indexSearchFiltered usearchKeySearchFunc
+	indexSearchExcluded usearchKeySearchFunc
+	indexLastError      func(unsafe.Pointer, unsafe.Pointer, uintptr) uintptr
 
 	indexReserveThreads func(unsafe.Pointer, uintptr, uintptr) bool
 }
+
+type usearchKeySearchFunc func(unsafe.Pointer, unsafe.Pointer, uintptr, uintptr,
+	unsafe.Pointer, uintptr, unsafe.Pointer, unsafe.Pointer, *uintptr) int32
 
 func loadUSearchAPI(path string) (usearchNativeAPI, error) {
 	candidates := usearchLibraryCandidates(path)
@@ -115,7 +118,7 @@ func (l *puregoUSearchAPI) register() (err error) {
 	register(&l.abiVersionFunc, "bluge_usearch_abi_version")
 	register(&l.indexCreate, "bluge_usearch_index_create")
 	register(&l.indexOpen, "bluge_usearch_index_open")
-	register(&l.indexOpenBuffer, "bluge_usearch_index_open_buffer")
+	register(&l.indexViewBuffer, "bluge_usearch_index_view_buffer")
 	register(&l.indexDestroy, "bluge_usearch_index_destroy")
 	register(&l.indexDimensions, "bluge_usearch_index_dimensions")
 	register(&l.indexSize, "bluge_usearch_index_size")
@@ -131,6 +134,7 @@ func (l *puregoUSearchAPI) register() (err error) {
 	register(&l.indexSave, "bluge_usearch_index_save")
 	register(&l.indexSearch, "bluge_usearch_index_search")
 	register(&l.indexSearchFiltered, "bluge_usearch_index_search_filtered")
+	register(&l.indexSearchExcluded, "bluge_usearch_index_search_excluded")
 	register(&l.indexLastError, "bluge_usearch_index_last_error")
 
 	register(&l.indexReserveThreads, "bluge_usearch_index_reserve_threads")
@@ -186,22 +190,22 @@ func uint64Pointer(values []uint64) unsafe.Pointer {
 	return unsafe.Pointer(&values[0])
 }
 
-func (l *puregoUSearchAPI) create(dimensions uintptr, metric uint32, connectivity,
+func (l *puregoUSearchAPI) create(dimensions uintptr, metric, quantization uint32, connectivity,
 	expansionAdd, expansionSearch uintptr) unsafe.Pointer {
-	return l.prepareHandle(l.indexCreate(dimensions, metric, connectivity, expansionAdd, expansionSearch))
+	return l.prepareHandle(l.indexCreate(dimensions, metric, quantization, connectivity, expansionAdd, expansionSearch))
 }
 
 func (l *puregoUSearchAPI) open(path string) unsafe.Pointer {
 	return l.prepareHandle(l.indexOpen(path))
 }
 
-func (l *puregoUSearchAPI) openBuffer(data []byte) unsafe.Pointer {
+func (l *puregoUSearchAPI) viewBuffer(data []byte) unsafe.Pointer {
 	if len(data) == 0 {
 		return nil
 	}
-	handle := l.indexOpenBuffer(bytePointer(data), uintptr(len(data)))
+	handle := l.prepareHandle(l.indexViewBuffer(bytePointer(data), uintptr(len(data))))
 	runtime.KeepAlive(data)
-	return l.prepareHandle(handle)
+	return handle
 }
 
 func (l *puregoUSearchAPI) prepareHandle(handle unsafe.Pointer) unsafe.Pointer {
@@ -381,14 +385,24 @@ func (l *puregoUSearchAPI) search(handle unsafe.Pointer, query []float32, count 
 
 func (l *puregoUSearchAPI) searchFiltered(handle unsafe.Pointer, query []float32, count int,
 	allowedKeys, keys []uint64, distances []float32) (int32, int) {
+	return l.searchWithKeys(l.indexSearchFiltered, handle, query, count, allowedKeys, keys, distances)
+}
+
+func (l *puregoUSearchAPI) searchExcluded(handle unsafe.Pointer, query []float32, count int,
+	excludedKeys, keys []uint64, distances []float32) (int32, int) {
+	return l.searchWithKeys(l.indexSearchExcluded, handle, query, count, excludedKeys, keys, distances)
+}
+
+func (l *puregoUSearchAPI) searchWithKeys(search usearchKeySearchFunc, handle unsafe.Pointer, query []float32,
+	count int, filterKeys, keys []uint64, distances []float32) (int32, int) {
 	release := l.acquire(handle)
 	defer release()
 	var resultCount uintptr
-	status := l.indexSearchFiltered(handle, vectorPointer(query), uintptr(len(query)), uintptr(count),
-		uint64Pointer(allowedKeys), uintptr(len(allowedKeys)), uint64Pointer(keys),
+	status := search(handle, vectorPointer(query), uintptr(len(query)), uintptr(count),
+		uint64Pointer(filterKeys), uintptr(len(filterKeys)), uint64Pointer(keys),
 		vectorPointer(distances), &resultCount)
 	runtime.KeepAlive(query)
-	runtime.KeepAlive(allowedKeys)
+	runtime.KeepAlive(filterKeys)
 	runtime.KeepAlive(keys)
 	runtime.KeepAlive(distances)
 	return status, int(resultCount)

@@ -116,7 +116,7 @@ if err := writer.InsertMany(chunks); err != nil {
 `Writer.InsertMany` 和 `Writer.UpdateMany` 各自只提交一个 text batch，并把整批
 向量 mutation 交给 backend。首次构建大语料时优先使用
 `OfflineWriter.InsertMany`：它按配置的 batch size 构建 segment，再并行合并。
-USearch 的新增和删除通过 ABI 4 批量传递；新增向量使用 row-major 缓冲区，并按
+USearch 的新增和删除通过 ABI 5 批量传递；新增向量使用 row-major 缓冲区，并按
 约 4 MiB 或最多 4096 行切分单次 FFI 调用。没有配置向量 backend 的传统文本
 `Insert`/`Batch` 路径不会提取 `_id`、复制向量或分配 `VectorChange`，同时仍会
 在提交前拒绝误加的 vector field。

@@ -5,15 +5,146 @@ use std::slice;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind, ffi::Matches};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn serialized_index(handle: *mut IndexHandle) -> Vec<u8> {
+        let mut bytes = vec![0; bluge_usearch_index_serialized_length(handle)];
+        let status =
+            unsafe { bluge_usearch_index_save_buffer(handle, bytes.as_mut_ptr(), bytes.len()) };
+        assert_eq!(status, 0);
+        bytes
+    }
+
+    #[test]
+    fn native_quantization_reduces_serialized_size() {
+        let dimensions = 512;
+        assert!(bluge_usearch_index_create(dimensions, METRIC_COSINE, 0, 16, 128, 64).is_null());
+        let mut f32_size = 0;
+        for quantization in [
+            QUANTIZATION_F32,
+            QUANTIZATION_F16,
+            QUANTIZATION_BF16,
+            QUANTIZATION_I8,
+        ] {
+            let handle =
+                bluge_usearch_index_create(dimensions, METRIC_COSINE, quantization, 16, 128, 64);
+            assert!(!handle.is_null());
+            let index = &handle_ref(handle).unwrap().index;
+            index.reserve(16).unwrap();
+            for position in 0..16 {
+                let mut values = vec![0.0f32; dimensions];
+                values[position] = 1.0;
+                assert_eq!(
+                    bluge_usearch_index_add(
+                        handle,
+                        position as u64 + 1,
+                        values.as_ptr(),
+                        dimensions
+                    ),
+                    0
+                );
+            }
+            let mut query = vec![0.0f32; dimensions];
+            query[3] = 1.0;
+            assert_eq!(index.search(&query, 1).unwrap().keys, [4]);
+            let bytes = serialized_index(handle);
+            if quantization == QUANTIZATION_F32 {
+                f32_size = bytes.len();
+            } else {
+                assert!(
+                    bytes.len() * 4 < f32_size * 3,
+                    "quantization {quantization}"
+                );
+            }
+            unsafe { bluge_usearch_index_destroy(handle) };
+        }
+    }
+
+    #[test]
+    fn view_buffer_supports_search_and_get_but_not_mutation() {
+        let writer = bluge_usearch_index_create(2, METRIC_L2, QUANTIZATION_F32, 16, 128, 64);
+        assert_eq!(bluge_usearch_index_reserve(writer, 1), 0);
+        let query = [1.0f32, 0.0];
+        assert_eq!(
+            bluge_usearch_index_add(writer, 7, query.as_ptr(), query.len()),
+            0
+        );
+        let bytes = serialized_index(writer);
+        unsafe { bluge_usearch_index_destroy(writer) };
+
+        assert!(unsafe { bluge_usearch_index_view_buffer(ptr::null(), bytes.len()) }.is_null());
+        assert!(unsafe { bluge_usearch_index_view_buffer(bytes.as_ptr(), 0) }.is_null());
+        let view = unsafe { bluge_usearch_index_view_buffer(bytes.as_ptr(), bytes.len()) };
+        assert!(!view.is_null());
+        assert!(bluge_usearch_index_reserve_threads(view, 1, 2));
+        assert_ne!(bluge_usearch_index_remove(view, 7), 0);
+        assert_ne!(bluge_usearch_index_compact(view), 0);
+        let mut keys = [0u64];
+        let mut distances = [1.0f32];
+        let mut count = 0;
+        let status = unsafe {
+            bluge_usearch_index_search(
+                view,
+                query.as_ptr(),
+                query.len(),
+                1,
+                keys.as_mut_ptr(),
+                distances.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        assert_eq!((status, count, keys, distances), (0, 1, [7], [0.0]));
+        let mut output = [0.0f32; 2];
+        let status = unsafe {
+            bluge_usearch_index_get(view, 7, output.as_mut_ptr(), output.len(), &mut count)
+        };
+        assert_eq!((status, count, output), (0, 1, query));
+        unsafe { bluge_usearch_index_destroy(view) };
+    }
+
+    #[test]
+    fn excluded_search_handles_empty_partial_and_full_lists() {
+        let handle = bluge_usearch_index_create(2, METRIC_L2, QUANTIZATION_F32, 16, 128, 64);
+        let index = &handle_ref(handle).unwrap().index;
+        index.reserve(4).unwrap();
+        for key in 1..=4 {
+            index.add(key, &[key as f32, 0.0]).unwrap();
+        }
+        let query = [1.0f32, 0.0];
+        for (excluded, expected) in [
+            (&[][..], &[1, 2, 3, 4][..]),
+            (&[1, 3][..], &[2, 4][..]),
+            (&[1, 2, 3, 4][..], &[][..]),
+        ] {
+            let mut keys = [0u64; 4];
+            let mut distances = [0.0f32; 4];
+            let mut count = 4;
+            let status = unsafe {
+                bluge_usearch_index_search_excluded(
+                    handle,
+                    query.as_ptr(),
+                    query.len(),
+                    keys.len(),
+                    excluded.as_ptr(),
+                    excluded.len(),
+                    keys.as_mut_ptr(),
+                    distances.as_mut_ptr(),
+                    &mut count,
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!(&keys[..count], expected);
+        }
+        unsafe { bluge_usearch_index_destroy(handle) };
+    }
+
     #[test]
     fn get_rejects_missing_key() {
-        let handle = bluge_usearch_index_create(2, METRIC_L2, 16, 128, 64);
+        let handle = bluge_usearch_index_create(2, METRIC_L2, QUANTIZATION_F32, 16, 128, 64);
         let index = &handle_ref(handle).unwrap().index;
         index.reserve(1).unwrap();
         index.add(1, &[1.0f32, 0.0]).unwrap();
@@ -29,7 +160,7 @@ mod tests {
 
     #[test]
     fn filtered_search_uses_sorted_allowed_keys() {
-        let handle = bluge_usearch_index_create(2, METRIC_L2, 16, 128, 64);
+        let handle = bluge_usearch_index_create(2, METRIC_L2, QUANTIZATION_F32, 16, 128, 64);
         let index = &handle_ref(handle).unwrap().index;
         index.reserve(4).unwrap();
         for key in 1..=4 {
@@ -60,7 +191,7 @@ mod tests {
 
     #[test]
     fn compact_preserves_keys_and_subsequent_replacements() {
-        let handle = bluge_usearch_index_create(32, METRIC_COSINE, 16, 128, 64);
+        let handle = bluge_usearch_index_create(32, METRIC_COSINE, QUANTIZATION_F32, 16, 128, 64);
         assert!(!handle.is_null());
         let index = &handle_ref(handle).unwrap().index;
         let value = |key: u64, revision: u64| -> Vec<f32> {
@@ -106,13 +237,18 @@ mod tests {
 const METRIC_L2: u32 = 1;
 const METRIC_DOT: u32 = 2;
 const METRIC_COSINE: u32 = 3;
-const ABI_VERSION: u32 = 4;
+const QUANTIZATION_F32: u32 = 1;
+const QUANTIZATION_F16: u32 = 2;
+const QUANTIZATION_BF16: u32 = 3;
+const QUANTIZATION_I8: u32 = 4;
+const ABI_VERSION: u32 = 5;
 
 static HARDWARE_COMPILED: OnceLock<CString> = OnceLock::new();
 static HARDWARE_AVAILABLE: OnceLock<CString> = OnceLock::new();
 
 pub struct IndexHandle {
     index: Index,
+    read_only: bool,
     last_error: Mutex<Vec<u8>>,
 }
 
@@ -120,6 +256,7 @@ impl IndexHandle {
     fn new(index: Index) -> Self {
         Self {
             index,
+            read_only: false,
             last_error: Mutex::new(Vec::new()),
         }
     }
@@ -144,6 +281,16 @@ fn metric_kind(metric: u32) -> Result<MetricKind, String> {
         METRIC_DOT => Ok(MetricKind::IP),
         METRIC_COSINE => Ok(MetricKind::Cos),
         _ => Err(format!("unsupported metric {metric}")),
+    }
+}
+
+fn quantization_kind(quantization: u32) -> Option<ScalarKind> {
+    match quantization {
+        QUANTIZATION_F32 => Some(ScalarKind::F32),
+        QUANTIZATION_F16 => Some(ScalarKind::F16),
+        QUANTIZATION_BF16 => Some(ScalarKind::BF16),
+        QUANTIZATION_I8 => Some(ScalarKind::I8),
+        _ => None,
     }
 }
 
@@ -190,6 +337,18 @@ fn status(
     }
 }
 
+fn mutation_status(
+    handle: *mut IndexHandle,
+    operation: impl FnOnce(&IndexHandle) -> Result<(), String>,
+) -> i32 {
+    status(handle, |handle| {
+        if handle.read_only {
+            return Err("index view is read-only".to_owned());
+        }
+        operation(handle)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bluge_usearch_abi_version() -> u32 {
     ABI_VERSION
@@ -223,15 +382,19 @@ pub extern "C" fn bluge_usearch_hardware_acceleration_available() -> *const c_ch
 pub extern "C" fn bluge_usearch_index_create(
     dimensions: usize,
     metric: u32,
+    quantization: u32,
     connectivity: usize,
     expansion_add: usize,
     expansion_search: usize,
 ) -> *mut IndexHandle {
+    let Some(quantization) = quantization_kind(quantization) else {
+        return ptr::null_mut();
+    };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let options = IndexOptions {
             dimensions,
             metric: metric_kind(metric)?,
-            quantization: ScalarKind::F32,
+            quantization,
             connectivity,
             expansion_add,
             expansion_search,
@@ -327,8 +490,11 @@ pub unsafe extern "C" fn bluge_usearch_index_save_buffer(
     })
 }
 
+/// # Safety
+/// `data` must contain `length` readable bytes and remain valid and unchanged
+/// until the returned handle has been destroyed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bluge_usearch_index_open_buffer(
+pub unsafe extern "C" fn bluge_usearch_index_view_buffer(
     data: *const u8,
     length: usize,
 ) -> *mut IndexHandle {
@@ -337,9 +503,13 @@ pub unsafe extern "C" fn bluge_usearch_index_open_buffer(
     }
     let data = unsafe { slice::from_raw_parts(data, length) };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Index::restore_from_buffer(data)
-            .map(IndexHandle::new)
-            .map_err(|error| error.to_string())
+        Index::metadata_from_buffer(data).and_then(|metadata| {
+            let index = Index::new(&metadata.into())?;
+            unsafe { index.view_from_buffer(data)? };
+            let mut handle = IndexHandle::new(index);
+            handle.read_only = true;
+            Ok(handle)
+        })
     }));
     match result {
         Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
@@ -349,7 +519,7 @@ pub unsafe extern "C" fn bluge_usearch_index_open_buffer(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bluge_usearch_index_reserve(handle: *mut IndexHandle, capacity: usize) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         handle
             .index
             .reserve(capacity)
@@ -381,7 +551,7 @@ pub extern "C" fn bluge_usearch_index_add(
     data: *const f32,
     len: usize,
 ) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         let data = vector(data, len)?;
         handle
             .index
@@ -404,7 +574,7 @@ pub unsafe extern "C" fn bluge_usearch_index_add_batch(
     count: usize,
     dimensions: usize,
 ) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         if count == 0 {
             return Ok(());
         }
@@ -471,7 +641,7 @@ pub unsafe extern "C" fn bluge_usearch_index_get(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bluge_usearch_index_remove(handle: *mut IndexHandle, key: u64) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         handle
             .index
             .remove(key)
@@ -491,7 +661,7 @@ pub unsafe extern "C" fn bluge_usearch_index_remove_batch(
     keys: *const u64,
     count: usize,
 ) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         if count == 0 {
             return Ok(());
         }
@@ -511,7 +681,7 @@ pub unsafe extern "C" fn bluge_usearch_index_remove_batch(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bluge_usearch_index_compact(handle: *mut IndexHandle) -> i32 {
-    status(handle, |handle| {
+    mutation_status(handle, |handle| {
         handle.index.compact().map_err(|error| error.to_string())?;
         // USearch 2.26 reorders slots without rebuilding its key lookup and
         // free-slot queue. Reload before any subsequent lookup or mutation.
@@ -535,6 +705,74 @@ pub extern "C" fn bluge_usearch_index_save(handle: *mut IndexHandle, path: *cons
     })
 }
 
+enum SearchFilter {
+    None,
+    Allowed(*const u64, usize),
+    Excluded(*const u64, usize),
+}
+
+impl SearchFilter {
+    fn search(self, index: &Index, query: &[f32], count: usize) -> Result<Option<Matches>, String> {
+        let matches = match self {
+            Self::Allowed(_, 0) => return Ok(None),
+            Self::None | Self::Excluded(_, 0) => index.search(query, count),
+            Self::Allowed(keys, len) | Self::Excluded(keys, len) => {
+                if keys.is_null() {
+                    return Err("search key buffer is null".to_owned());
+                }
+                let keys = unsafe { slice::from_raw_parts(keys, len) };
+                let exclude = matches!(self, Self::Excluded(..));
+                index.filtered_search(query, count, |key| {
+                    keys.binary_search(&key).is_ok() != exclude
+                })
+            }
+        };
+        matches.map(Some).map_err(|error| error.to_string())
+    }
+}
+
+struct SearchOutput {
+    keys: *mut u64,
+    distances: *mut f32,
+    count: *mut usize,
+}
+
+fn search_index(
+    handle: *mut IndexHandle,
+    query: *const f32,
+    query_len: usize,
+    count: usize,
+    filter: SearchFilter,
+    output: SearchOutput,
+) -> i32 {
+    status(handle, |handle| {
+        if output.count.is_null() {
+            return Err("output count is null".to_owned());
+        }
+        unsafe { *output.count = 0 };
+        let query = vector(query, query_len)?;
+        let Some(matches) = filter.search(&handle.index, query, count)? else {
+            return Ok(());
+        };
+        if matches.keys.is_empty() {
+            return Ok(());
+        }
+        if output.keys.is_null() || output.distances.is_null() {
+            return Err("search output buffer is null".to_owned());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(matches.keys.as_ptr(), output.keys, matches.keys.len());
+            ptr::copy_nonoverlapping(
+                matches.distances.as_ptr(),
+                output.distances,
+                matches.distances.len(),
+            );
+            *output.count = matches.keys.len();
+        }
+        Ok(())
+    })
+}
+
 /// # Safety
 ///
 /// `handle`, `query`, and the output buffers must remain valid for the
@@ -549,43 +787,18 @@ pub unsafe extern "C" fn bluge_usearch_index_search(
     out_distances: *mut f32,
     out_count: *mut usize,
 ) -> i32 {
-    let handle = match handle_ref(handle) {
-        Ok(handle) => handle,
-        Err(_) => return -1,
-    };
-    if out_count.is_null() {
-        return handle.set_error("output count is null");
-    }
-    unsafe { *out_count = 0 };
-    handle.clear_error();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let query = vector(query, query_len)?;
-        let matches = handle
-            .index
-            .search(query, count)
-            .map_err(|error| error.to_string())?;
-        if !matches.keys.is_empty() && (out_keys.is_null() || out_distances.is_null()) {
-            return Err("search output buffer is null".to_owned());
-        }
-        if !matches.keys.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(matches.keys.as_ptr(), out_keys, matches.keys.len());
-                ptr::copy_nonoverlapping(
-                    matches.distances.as_ptr(),
-                    out_distances,
-                    matches.distances.len(),
-                );
-                *out_count = matches.keys.len();
-            }
-        }
-        Ok(())
-    }));
-
-    match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(error)) => handle.set_error(error),
-        Err(_) => handle.set_error("native index operation panicked"),
-    }
+    search_index(
+        handle,
+        query,
+        query_len,
+        count,
+        SearchFilter::None,
+        SearchOutput {
+            keys: out_keys,
+            distances: out_distances,
+            count: out_count,
+        },
+    )
 }
 
 /// # Safety
@@ -603,50 +816,47 @@ pub unsafe extern "C" fn bluge_usearch_index_search_filtered(
     out_distances: *mut f32,
     out_count: *mut usize,
 ) -> i32 {
-    let handle = match handle_ref(handle) {
-        Ok(handle) => handle,
-        Err(_) => return -1,
-    };
-    if out_count.is_null() {
-        return handle.set_error("output count is null");
-    }
-    unsafe { *out_count = 0 };
-    handle.clear_error();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let query = vector(query, query_len)?;
-        if allowed_count == 0 {
-            return Ok(());
-        }
-        if allowed_keys.is_null() {
-            return Err("allowed key buffer is null".to_owned());
-        }
-        let allowed_keys = unsafe { slice::from_raw_parts(allowed_keys, allowed_count) };
-        let matches = handle
-            .index
-            .filtered_search(query, count, |key| allowed_keys.binary_search(&key).is_ok())
-            .map_err(|error| error.to_string())?;
-        if !matches.keys.is_empty() && (out_keys.is_null() || out_distances.is_null()) {
-            return Err("filtered search output buffer is null".to_owned());
-        }
-        if !matches.keys.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(matches.keys.as_ptr(), out_keys, matches.keys.len());
-                ptr::copy_nonoverlapping(
-                    matches.distances.as_ptr(),
-                    out_distances,
-                    matches.distances.len(),
-                );
-                *out_count = matches.keys.len();
-            }
-        }
-        Ok(())
-    }));
+    search_index(
+        handle,
+        query,
+        query_len,
+        count,
+        SearchFilter::Allowed(allowed_keys, allowed_count),
+        SearchOutput {
+            keys: out_keys,
+            distances: out_distances,
+            count: out_count,
+        },
+    )
+}
 
-    match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(error)) => handle.set_error(error),
-        Err(_) => handle.set_error("native filtered search operation panicked"),
-    }
+/// # Safety
+/// All buffers remain valid until return; output buffers hold `count` entries.
+/// `excluded_keys` contains `excluded_count` ascending, unique keys.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bluge_usearch_index_search_excluded(
+    handle: *mut IndexHandle,
+    query: *const f32,
+    query_len: usize,
+    count: usize,
+    excluded_keys: *const u64,
+    excluded_count: usize,
+    out_keys: *mut u64,
+    out_distances: *mut f32,
+    out_count: *mut usize,
+) -> i32 {
+    search_index(
+        handle,
+        query,
+        query_len,
+        count,
+        SearchFilter::Excluded(excluded_keys, excluded_count),
+        SearchOutput {
+            keys: out_keys,
+            distances: out_distances,
+            count: out_count,
+        },
+    )
 }
 
 /// # Safety

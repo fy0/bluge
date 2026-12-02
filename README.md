@@ -342,7 +342,7 @@ reclaims obsolete generations while preserving those held by readers, including
 across processes. `VerifyCollection` checks metadata and file sizes. Document
 revisions are stored atomically with text; vector operations load revision
 snapshots lazily. The current Collection format is version 3 and the native
-adapter requires ABI 4. See the
+adapter requires ABI 5. See the
 [Collection usage and storage guide](docs/separate-vector-storage-experiment.md).
 
 ### BM25 Scoring Modes

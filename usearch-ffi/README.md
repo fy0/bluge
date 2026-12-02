@@ -19,22 +19,30 @@ the search algorithm. This adapter depends on that crate and adds the stable
 
 The Rust layer handles ownership and error conversion outside the search hot
 loop. Vector data and result buffers cross the boundary without per-element
-translation. Filtered queries pass ascending, unique keys from Go. Rust's
-predicate uses binary search directly on that slice without a heap allocation.
+translation. Allowlist and exclusion queries pass ascending, unique keys from
+Go. Rust's predicate uses binary search directly on that slice without a heap
+allocation. An empty exclusion list is an unfiltered search.
 
 Row-major additions and key removals cross the ABI in batches. Each addition
 call carries at most 4096 rows and roughly 4 MiB of float32 values.
 
-Bluge requires ABI 4 and resolves every symbol at load time. Each index reserves
-64 native search contexts. A semaphore bounds concurrent calls to that count;
-operations that change native storage acquire every permit.
+Bluge requires ABI 5 and resolves the required symbols at load time. Each
+index reserves 64 native search contexts. A semaphore bounds concurrent calls
+to that count; operations that change native storage acquire every permit.
+
+Index creation accepts `F32`, `F16`, `BF16`, and `I8` storage; Go defaults to
+`F32`. Input and query vectors remain float32, and loading uses the scalar kind
+recorded in the serialized index, regardless of the current creation options.
+`bluge_usearch_index_view_buffer` opens a read-only view without copying the
+serialized graph or vector data. The caller must keep the bytes valid and
+unchanged until after destroying the view. There is no path-based view entry
+point; Collection supplies its own read-only file mapping.
 
 USearch 2.26.0 compaction changes graph slot positions without refreshing the
 live key lookup and free-slot queue. The adapter therefore reloads its native
 serialization after compaction before returning. This preserves key/vector
-identity during subsequent updates; rebuild the native library when adopting
-this fix. The ABI stays at 4. The extra in-memory serialization affects update
-latency and peak memory, not the on-disk float32 format.
+identity during subsequent updates. The extra in-memory serialization affects
+update latency and peak memory, not the on-disk format.
 
 ## Loading from Go
 
@@ -74,7 +82,7 @@ Branch and pull-request builds remain temporary Actions artifacts. Pushing a
 semantic Bluge tag such as `v0.6.0` waits for all six native builds and their
 complete `CGO_ENABLED=0` Go test suites, then publishes the
 corresponding GitHub Release. Release assets use names such as
-`vector-engine-abi4-windows-amd64.zip` and are accompanied by a single
+`vector-engine-abi5-windows-amd64.zip` and are accompanied by a single
 `SHA256SUMS` file. GitHub also provides the normal source archives for the Go
 module in the same release.
 
@@ -111,5 +119,5 @@ The native adapter and its dependencies retain independent compatibility
 identifiers inside `manifest.json`. `Cargo.toml` versions the adapter,
 `Cargo.lock` pins the exact USearch dependency compiled into an artifact, and
 `bluge_usearch_abi_version` identifies the C contract. The current release uses
-adapter 0.1.0, USearch 2.26.0, and ABI 4. Any other ABI version is rejected
+adapter 0.1.0, USearch 2.26.0, and ABI 5. Any other ABI version is rejected
 before opening an index.

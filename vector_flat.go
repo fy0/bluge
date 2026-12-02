@@ -274,6 +274,16 @@ func betterFlatVectorHit(first, second VectorHit) bool {
 
 func (f *flatVectorIndex) searchVectorCandidates(field string, query []float32, k int,
 	allowed map[Identifier]struct{}) ([]VectorHit, error) {
+	return f.searchVectorKeys(field, query, k, allowed, nil)
+}
+
+func (f *flatVectorIndex) searchVectorExcluded(field string, query []float32, k int,
+	excluded map[Identifier]struct{}) ([]VectorHit, error) {
+	return f.searchVectorKeys(field, query, k, nil, excluded)
+}
+
+func (f *flatVectorIndex) searchVectorKeys(field string, query []float32, k int,
+	allowed, excluded map[Identifier]struct{}) ([]VectorHit, error) {
 	f.mu.RLock()
 	spec, ok := f.specs[field]
 	records := f.vectors[field]
@@ -289,6 +299,11 @@ func (f *flatVectorIndex) searchVectorCandidates(field string, query []float32, 
 
 	hits := make(flatVectorHitHeap, 0, min(k, len(records)))
 	for id, record := range records {
+		if excluded != nil {
+			if _, skip := excluded[id]; skip {
+				continue
+			}
+		}
 		if allowed != nil {
 			if _, ok := allowed[id]; !ok {
 				continue

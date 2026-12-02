@@ -15,6 +15,8 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/blevesearch/mmap-go"
+
 	"github.com/fy0/bluge/internal/fsatomic"
 )
 
@@ -286,8 +288,7 @@ func validateCollectionNativeMetadata(m *collectionVectorMetadata) error {
 	return nil
 }
 
-// openCollectionVectors loads a private native handle, never the handle of a
-// live reader. A nonempty staging directory permits writes to this copy only.
+// openCollectionVectors opens a read-only generation or a private writable staging copy.
 func openCollectionVectors(config CollectionConfig, space collectionSpace,
 	m *collectionVectorMetadata, staging string) (VectorIndex, error) {
 	indexPath, _ := collectionGenerationFiles(collectionSpacePath(config.Path, space.Spec.ID), space.Generation)
@@ -309,6 +310,11 @@ func openCollectionVectors(config CollectionConfig, space collectionSpace,
 		}
 		return f, nil
 	}
+	return openCollectionUSearch(config, space, m, indexPath, staging)
+}
+
+func openCollectionUSearch(config CollectionConfig, space collectionSpace, m *collectionVectorMetadata,
+	indexPath, staging string) (VectorIndex, error) {
 	api, err := loadUSearchAPI(config.LibraryPath)
 	if err != nil {
 		return nil, err
@@ -318,24 +324,55 @@ func openCollectionVectors(config CollectionConfig, space collectionSpace,
 		native = *m.Native
 	}
 	u := &usearchVectorIndex{api: api, root: staging, options: config.USearchOptions, manifest: native,
-		reverse: make(map[uint64]Identifier, len(native.IDs)), indices: make(map[string]unsafe.Pointer)}
+		readOnly: staging == "",
+		reverse:  make(map[uint64]Identifier, len(native.IDs)), indices: make(map[string]unsafe.Pointer)}
 	for id, key := range native.IDs {
 		u.reverse[key] = Identifier(id)
 	}
-	if space.Generation != 0 {
-		handle := api.open(indexPath)
-		if handle == nil {
-			return nil, fmt.Errorf("%w: cannot open native vector index", ErrCollectionCorrupt)
+	if space.Generation == 0 {
+		return u, nil
+	}
+	var handle unsafe.Pointer
+	if u.readOnly {
+		view, err := mapCollectionUSearch(indexPath)
+		if err != nil {
+			return nil, err
 		}
-		u.indices[space.Spec.Field] = handle
-		dims, count := api.dimensions(handle), api.size(handle)
-		if dims != space.Spec.Dims || count != len(m.Revisions) {
-			_ = u.Close()
-			return nil, fmt.Errorf("%w: native generation %d has dimensions=%d count=%d, expected dimensions=%d count=%d", ErrCollectionCorrupt,
-				space.Generation, dims, count, space.Spec.Dims, len(m.Revisions))
-		}
+		u.mappedViews = append(u.mappedViews, view)
+		handle = api.viewBuffer(view.mm)
+	} else {
+		handle = api.open(indexPath)
+	}
+	if handle == nil {
+		return nil, errors.Join(fmt.Errorf("%w: cannot open native vector index", ErrCollectionCorrupt), u.Close())
+	}
+	u.indices[space.Spec.Field] = handle
+	dims, count := api.dimensions(handle), api.size(handle)
+	if dims != space.Spec.Dims || count != len(m.Revisions) {
+		return nil, errors.Join(fmt.Errorf(
+			"%w: native generation %d has dimensions=%d count=%d, expected dimensions=%d count=%d",
+			ErrCollectionCorrupt, space.Generation, dims, count, space.Spec.Dims, len(m.Revisions)), u.Close())
 	}
 	return u, nil
+}
+
+func mapCollectionUSearch(path string) (usearchMappedView, error) {
+	file, err := os.Open(path) // #nosec G703
+	if err != nil {
+		return usearchMappedView{}, fmt.Errorf("%w: open native vector index: %w", ErrCollectionCorrupt, err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return usearchMappedView{}, errors.Join(fmt.Errorf("%w: stat native vector index: %w", ErrCollectionCorrupt, err), file.Close())
+	}
+	if info.Size() == 0 {
+		return usearchMappedView{}, errors.Join(fmt.Errorf("%w: empty native vector index", ErrCollectionCorrupt), file.Close())
+	}
+	mm, err := mmap.Map(file, mmap.RDONLY, 0)
+	if err != nil {
+		return usearchMappedView{}, errors.Join(fmt.Errorf("%w: map native vector index: %w", ErrCollectionCorrupt, err), file.Close())
+	}
+	return usearchMappedView{mm: mm, file: file}, nil
 }
 
 func (c *Collection) UpsertVectors(spaceID string, records []VectorRecord) error {

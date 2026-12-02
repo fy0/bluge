@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -34,6 +35,13 @@ func (b *EmbeddedUSearchVectorBackend) WithLibraryPath(path string) *EmbeddedUSe
 	return &copy
 }
 
+// WithOptions returns a copy configured to build and merge new vector payloads with options.
+func (b *EmbeddedUSearchVectorBackend) WithOptions(options USearchVectorOptions) *EmbeddedUSearchVectorBackend {
+	copy := *b
+	copy.options = options
+	return &copy
+}
+
 func (b *EmbeddedUSearchVectorBackend) Open(Config) (VectorIndex, error) {
 	return nil, errors.New("embedded usearch backend is opened from an index snapshot")
 }
@@ -43,14 +51,17 @@ func (b *EmbeddedUSearchVectorBackend) BuildVectorPayload(field string,
 	if len(records) == 0 {
 		return segment.VectorPayload{}, nil
 	}
-	options := b.options
+	options, err := b.options.normalized()
+	if err != nil {
+		return segment.VectorPayload{}, err
+	}
 	api, err := loadUSearchAPI(b.libraryPath)
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
 	dimensions := len(records[0].Values)
 	similarity := VectorSimilarity(records[0].Similarity)
-	handle := api.create(uintptr(dimensions), usearchMetric(similarity),
+	handle := api.create(uintptr(dimensions), usearchMetric(similarity), usearchQuantization(options.Quantization),
 		uintptr(options.Connectivity), uintptr(options.ExpansionAdd), uintptr(options.ExpansionSearch))
 	if handle == nil {
 		return segment.VectorPayload{}, fmt.Errorf("create embedded usearch field %q failed", field)
@@ -104,7 +115,10 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	if live == 0 {
 		return segment.VectorPayload{}, nil
 	}
-	options := b.options
+	options, err := b.options.normalized()
+	if err != nil {
+		return segment.VectorPayload{}, err
+	}
 	api, err := loadUSearchAPI(b.libraryPath)
 	if err != nil {
 		return segment.VectorPayload{}, err
@@ -112,7 +126,7 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	first := inputs[0].Payload
 	dimensions := int(first.Dimensions)
 	similarity := VectorSimilarity(first.Similarity)
-	target := api.create(uintptr(dimensions), usearchMetric(similarity),
+	target := api.create(uintptr(dimensions), usearchMetric(similarity), usearchQuantization(options.Quantization),
 		uintptr(options.Connectivity), uintptr(options.ExpansionAdd), uintptr(options.ExpansionSearch))
 	if target == nil {
 		return segment.VectorPayload{}, fmt.Errorf("create merged embedded usearch field %q failed", field)
@@ -149,11 +163,14 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 
 func mergeUSearchInput(api usearchNativeAPI, adder *usearchBatchAdder,
 	input segment.VectorMergeInput, dimensions int, key *uint64) ([]uint32, error) {
-	source := api.openBuffer(input.Payload.Data)
+	source := api.viewBuffer(input.Payload.Data)
 	if source == nil {
 		return nil, errors.New("open vector payload failed")
 	}
-	defer api.destroy(source)
+	defer func() {
+		api.destroy(source)
+		runtime.KeepAlive(input.Payload.Data)
+	}()
 	docIDs := make([]uint32, 0, len(input.Payload.DocIDs))
 	vector := make([]float32, dimensions)
 	for sourceKey := range uint64(len(input.Payload.DocIDs)) {
@@ -268,7 +285,7 @@ func (b *EmbeddedUSearchVectorBackend) OpenSnapshot(snapshot *index.Snapshot) (V
 			if payload.Backend != b.Name() {
 				return fmt.Errorf("unsupported embedded vector backend %q", payload.Backend)
 			}
-			handle := api.openBuffer(payload.Data)
+			handle := api.viewBuffer(payload.Data)
 			if handle == nil {
 				return fmt.Errorf("open embedded vector field %q failed", field)
 			}
@@ -295,6 +312,7 @@ func (e *embeddedUSearchVectorIndex) Close() error {
 	for field, segments := range e.fields {
 		for _, segment := range segments {
 			segment.api.destroy(segment.handle)
+			runtime.KeepAlive(segment.payload.Data)
 		}
 		delete(e.fields, field)
 	}
@@ -365,19 +383,7 @@ func (e *embeddedUSearchVectorIndex) collectCandidates(segments []embeddedUSearc
 	allowedDocs []uint64) ([]embeddedVectorCandidate, error) {
 	candidates := make([]embeddedVectorCandidate, 0, len(segments)*k)
 	for _, segment := range segments {
-		allowedKeys, filtered := segment.allowedKeys(allowedDocs)
-		if allowedIDs != nil {
-			var err error
-			allowedKeys, err = e.allowedIDKeys(segment, allowedKeys, filtered, allowedIDs)
-			if err != nil {
-				return nil, err
-			}
-			filtered = true
-		}
-		if filtered && len(allowedKeys) == 0 {
-			continue
-		}
-		keys, distances, err := searchUSearch(segment.api, segment.handle, query, k, allowedKeys)
+		keys, distances, err := e.searchSegment(segment, query, k, allowedIDs, allowedDocs)
 		if err != nil {
 			return nil, err
 		}
@@ -397,6 +403,76 @@ func (e *embeddedUSearchVectorIndex) collectCandidates(segments []embeddedUSearc
 		}
 	}
 	return candidates, nil
+}
+
+func (e *embeddedUSearchVectorIndex) searchSegment(s embeddedUSearchSegment, query []float32, k int,
+	allowedIDs map[Identifier]struct{}, allowedDocs []uint64) ([]uint64, []float32, error) {
+	if allowedDocs == nil && allowedIDs == nil {
+		return s.searchLive(query, k)
+	}
+	allowedKeys, filtered := s.allowedKeys(allowedDocs)
+	if allowedIDs != nil {
+		var err error
+		allowedKeys, err = e.allowedIDKeys(s, allowedKeys, filtered, allowedIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+		filtered = true
+	}
+	if filtered && len(allowedKeys) == 0 {
+		return nil, nil, nil
+	}
+	return searchUSearch(s.api, s.handle, query, k, allowedKeys)
+}
+
+func (s embeddedUSearchSegment) searchLive(query []float32, k int) ([]uint64, []float32, error) {
+	excluded := s.deletedKeys()
+	count := len(s.payload.DocIDs)
+	switch {
+	case len(excluded) == count:
+		return nil, nil, nil
+	case len(excluded) == 0:
+		return searchUSearch(s.api, s.handle, query, k, nil)
+	case len(excluded) <= count/2:
+		return searchUSearchExcluded(s.api, s.handle, query, k, excluded)
+	}
+	allowed := make([]uint64, 0, count-len(excluded))
+	next := uint64(1)
+	for _, skip := range excluded {
+		for ; next < skip; next++ {
+			allowed = append(allowed, next)
+		}
+		next = skip + 1
+	}
+	for ; next <= uint64(count); next++ {
+		allowed = append(allowed, next)
+	}
+	return searchUSearch(s.api, s.handle, query, k, allowed)
+}
+
+func (s embeddedUSearchSegment) deletedKeys() []uint64 {
+	if s.deleted == nil || s.deleted.IsEmpty() {
+		return nil
+	}
+	docIDs := s.payload.DocIDs
+	var keys []uint64
+	if s.deleted.GetCardinality() < uint64(len(docIDs))/8 {
+		iter := s.deleted.Iterator()
+		for iter.HasNext() {
+			doc := iter.Next()
+			pos, _ := slices.BinarySearch(docIDs, doc)
+			for ; pos < len(docIDs) && docIDs[pos] == doc; pos++ {
+				keys = append(keys, uint64(pos+1))
+			}
+		}
+		return keys
+	}
+	for pos, doc := range docIDs {
+		if s.deleted.Contains(doc) {
+			keys = append(keys, uint64(pos+1))
+		}
+	}
+	return keys
 }
 
 func (e *embeddedUSearchVectorIndex) allowedIDKeys(s embeddedUSearchSegment, keys []uint64,

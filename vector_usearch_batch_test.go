@@ -52,7 +52,7 @@ type fakeUSearchAPI struct {
 	compactErr        bool
 }
 
-func (f *fakeUSearchAPI) create(dimensions uintptr, metric uint32, _, _, _ uintptr) unsafe.Pointer {
+func (f *fakeUSearchAPI) create(dimensions uintptr, metric, _ uint32, _, _, _ uintptr) unsafe.Pointer {
 	f.calls.Add(1)
 	handle := &fakeUSearchHandle{
 		dimensions: int(dimensions),
@@ -75,7 +75,7 @@ func (f *fakeUSearchAPI) open(path string) unsafe.Pointer {
 	return unsafe.Pointer(&fakeUSearchHandle{dimensions: saved.Dimensions, metric: saved.Metric, vectors: saved.Vectors})
 }
 
-func (f *fakeUSearchAPI) openBuffer([]byte) unsafe.Pointer { return nil }
+func (f *fakeUSearchAPI) viewBuffer([]byte) unsafe.Pointer { return nil }
 func (f *fakeUSearchAPI) destroy(unsafe.Pointer)           { f.calls.Add(1) }
 
 func (f *fakeUSearchAPI) dimensions(handle unsafe.Pointer) int {
@@ -185,11 +185,27 @@ func (f *fakeUSearchAPI) save(handle unsafe.Pointer, path string) int32 {
 
 func (f *fakeUSearchAPI) search(handle unsafe.Pointer, query []float32, count int, keys []uint64,
 	distances []float32) (int32, int) {
-	return f.searchFiltered(handle, query, count, nil, keys, distances)
+	return f.searchMatching(handle, query, count, keys, distances, func(uint64) bool { return true })
 }
 
 func (f *fakeUSearchAPI) searchFiltered(handle unsafe.Pointer, query []float32, count int,
 	allowed, keys []uint64, distances []float32) (int32, int) {
+	return f.searchMatching(handle, query, count, keys, distances, func(key uint64) bool {
+		_, ok := slices.BinarySearch(allowed, key)
+		return ok
+	})
+}
+
+func (f *fakeUSearchAPI) searchExcluded(handle unsafe.Pointer, query []float32, count int,
+	excluded, keys []uint64, distances []float32) (int32, int) {
+	return f.searchMatching(handle, query, count, keys, distances, func(key uint64) bool {
+		_, ok := slices.BinarySearch(excluded, key)
+		return !ok
+	})
+}
+
+func (f *fakeUSearchAPI) searchMatching(handle unsafe.Pointer, query []float32, count int, keys []uint64,
+	distances []float32, include func(uint64) bool) (int32, int) {
 	f.calls.Add(1)
 	native := (*fakeUSearchHandle)(handle)
 	type match struct {
@@ -198,7 +214,7 @@ func (f *fakeUSearchAPI) searchFiltered(handle unsafe.Pointer, query []float32, 
 	}
 	var results []match
 	for key, vector := range native.vectors {
-		if _, ok := slices.BinarySearch(allowed, key); allowed != nil && !ok {
+		if !include(key) {
 			continue
 		}
 		results = append(results, match{key: key, distance: fakeUSearchDistance(native.metric, query, vector)})
@@ -237,6 +253,27 @@ func fakeUSearchDistance(metric uint32, query, vector []float32) float32 {
 }
 
 func (f *fakeUSearchAPI) errorMessage(unsafe.Pointer) string { return "fake native failure" }
+
+func TestUSearchQuantizationOptions(t *testing.T) {
+	for _, test := range []struct {
+		input, want VectorQuantization
+		code        uint32
+	}{
+		{"", VectorQuantizationF32, 1},
+		{VectorQuantizationF32, VectorQuantizationF32, 1},
+		{VectorQuantizationF16, VectorQuantizationF16, 2},
+		{VectorQuantizationBF16, VectorQuantizationBF16, 3},
+		{VectorQuantizationI8, VectorQuantizationI8, 4},
+	} {
+		options, err := (USearchVectorOptions{Quantization: test.input}).normalized()
+		if err != nil || options.Quantization != test.want || usearchQuantization(options.Quantization) != test.code {
+			t.Errorf("quantization %q: got %q (%v), want %q (code %d)", test.input, options.Quantization, err, test.want, test.code)
+		}
+	}
+	if _, err := (USearchVectorOptions{Quantization: "int4"}).normalized(); err == nil {
+		t.Fatal("invalid quantization accepted")
+	}
+}
 
 func TestUSearchVectorIndexBatchesAndCoalescesMutations(t *testing.T) {
 	api := &fakeUSearchAPI{}
@@ -301,7 +338,7 @@ func TestUSearchVectorIndexBatchesAndCoalescesMutations(t *testing.T) {
 
 func TestUSearchBatchAdderBoundsRowsPerCall(t *testing.T) {
 	api := &fakeUSearchAPI{}
-	handle := api.create(1, 0, 0, 0, 0)
+	handle := api.create(1, 0, usearchQuantization(VectorQuantizationF32), 0, 0, 0)
 	adder := newUSearchBatchAdder(api, handle, 1)
 	for key := uint64(1); key <= usearchBatchMaxRows+1; key++ {
 		if err := adder.Add(key, []float32{float32(key)}); err != nil {
@@ -425,7 +462,7 @@ func TestEmbeddedVectorBoundsChecks(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &fakeUSearchAPI{}
-			handle := api.create(2, usearchMetric(VectorCosine), 16, 128, 64)
+			handle := api.create(2, usearchMetric(VectorCosine), usearchQuantization(VectorQuantizationF32), 16, 128, 64)
 			(*fakeUSearchHandle)(handle).vectors[tc.key] = []float32{1, 0}
 			idx := &embeddedUSearchVectorIndex{
 				fields: map[string][]embeddedUSearchSegment{
