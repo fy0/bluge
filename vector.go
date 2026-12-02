@@ -21,7 +21,6 @@ import (
 var ErrVectorUnsupported = errors.New("vector search is not enabled")
 
 var (
-	ErrVectorBackendReadOnly   = errors.New("vector backend is read-only")
 	ErrVectorFieldNotFound     = errors.New("vector field not found")
 	ErrVectorInvalidDimension  = errors.New("invalid dimension")
 	ErrVectorInvalidK          = errors.New("invalid k")
@@ -29,7 +28,6 @@ var (
 	ErrVectorInvalidField      = errors.New("invalid vector field")
 	ErrVectorFilterUnsupported = errors.New("vector filter unsupported")
 	ErrVectorPreparedFilter    = errors.New("invalid prepared filter")
-	ErrVectorDrift             = errors.New("vector sidecar has an ambiguous uncommitted batch")
 )
 
 type VectorSimilarity = segment.VectorSimilarity
@@ -72,25 +70,8 @@ type VectorChange struct {
 	Delete     bool
 }
 
-type VectorBatcher interface {
-	ApplyVectorChanges(changes []VectorChange) error
-}
-
-// VectorCheckpointer persists the current vector state as a checkpoint.
-type VectorCheckpointer interface {
-	Checkpoint() error
-}
-
 type vectorBatchTransaction interface {
 	applyVectorBatch(changes []VectorChange, commit func() error) error
-}
-
-type vectorFieldSchema interface {
-	vectorFieldSpecs() map[string]VectorFieldSpec
-}
-
-type VectorSnapshotter interface {
-	SnapshotVectorIndex() VectorIndex
 }
 
 type VectorCandidateSearcher interface {
@@ -121,18 +102,6 @@ type VectorBackend interface {
 	Open(config Config) (VectorIndex, error)
 }
 
-type readOnlyVectorBackend interface {
-	openReadOnly(Config) (VectorIndex, error)
-}
-
-type vectorPendingReconciler interface {
-	reconcilePending(*index.Snapshot) error
-}
-
-type vectorReadyChecker interface {
-	checkVectorReady() error
-}
-
 type segmentVectorBackend interface {
 	VectorBackend
 	segment.VectorSegmentBackend
@@ -150,71 +119,37 @@ func (config Config) WithVectorBackend(backend VectorBackend) Config {
 	return config
 }
 
-type vectorCoordinator interface {
-	initialize(*index.Writer) error
-	batch(*index.Batch, func() error) error
-	stage(*index.Batch, func() error) error
-	finish(func() error) error
-	reader(*index.Writer) (*index.Snapshot, VectorIndex, error)
-	checkpoint() error
-	close() error
-}
-
 type vectorState struct {
 	mu       sync.Mutex
 	closed   atomic.Bool
 	fields   map[string]VectorFieldSpec
-	config   Config
-	index    VectorIndex
 	embedded segmentVectorBackend
-	pending  []VectorChange
 }
 
-func newVectorState(config Config) *vectorState {
-	embedded, _ := config.VectorBackend.(segmentVectorBackend)
-	return &vectorState{config: config, embedded: embedded, fields: make(map[string]VectorFieldSpec)}
-}
-
-func openVectorCoordinator(config Config) (vectorCoordinator, error) {
-	state := newVectorState(config)
-	if state.embedded != nil {
-		return state, nil
-	}
-	var err error
-	state.index, err = state.open()
+func openVectorCoordinator(config Config) (*vectorState, error) {
+	embedded, err := configuredSegmentVectorBackend(config.VectorBackend)
 	if err != nil {
 		return nil, err
 	}
-	if schema, ok := state.index.(vectorFieldSchema); ok {
-		state.fields = schema.vectorFieldSpecs()
-	}
-	return state, nil
+	return &vectorState{embedded: embedded, fields: make(map[string]VectorFieldSpec)}, nil
 }
 
-func (v *vectorState) open() (VectorIndex, error) {
-	backend := v.config.VectorBackend
-	if backend == nil || backend.Name() == vectorBackendUnsupportedName {
+func configuredSegmentVectorBackend(backend VectorBackend) (segmentVectorBackend, error) {
+	switch backend := backend.(type) {
+	case nil, unsupportedVectorBackend:
+		return nil, nil
+	case segmentVectorBackend:
+		return backend, nil
+	default:
+		return nil, ErrVectorUnsupported
+	}
+}
+
+func openVectorSnapshot(backend segmentVectorBackend, snapshot *index.Snapshot) (VectorIndex, error) {
+	if backend == nil {
 		return nil, nil
 	}
-	return backend.Open(v.config)
-}
-
-func (v *vectorState) changes(batch *index.Batch) ([]VectorChange, error) {
-	if v.index == nil && v.embedded == nil {
-		hasVectors, err := batchContainsVectors(batch)
-		if hasVectors {
-			return nil, ErrVectorUnsupported
-		}
-		return nil, err
-	}
-	changes, err := vectorChangesForBatch(batch)
-	if err != nil {
-		return nil, err
-	}
-	if err := validatePublicVectorChanges(changes); err != nil {
-		return nil, err
-	}
-	return changes, nil
+	return backend.OpenSnapshot(snapshot)
 }
 
 func mergeVectorFieldSpecs(changes []VectorChange, fields map[string]VectorFieldSpec) (map[string]VectorFieldSpec, error) {
@@ -238,8 +173,7 @@ func mergeVectorFieldSpecs(changes []VectorChange, fields map[string]VectorField
 }
 
 func (v *vectorState) initialize(writer *index.Writer) error {
-	reconciler, recoverPending := v.index.(vectorPendingReconciler)
-	if v.embedded == nil && !recoverPending {
+	if v.embedded == nil {
 		return nil
 	}
 	snapshot, err := writer.Reader()
@@ -247,120 +181,51 @@ func (v *vectorState) initialize(writer *index.Writer) error {
 		return err
 	}
 	defer func() { _ = snapshot.Close() }()
-	if v.embedded != nil {
-		v.fields, err = v.embedded.VectorFieldSpecs(snapshot)
-		return err
-	}
-	if err := reconciler.reconcilePending(snapshot); err != nil {
-		return err
-	}
-	if schema, ok := v.index.(vectorFieldSchema); ok {
-		v.fields = schema.vectorFieldSpecs()
-	}
-	return nil
-}
-
-func (v *vectorState) commit(changes []VectorChange, commit func() error) error {
-	if v.embedded != nil || v.index == nil {
-		return commit()
-	}
-	if transaction, ok := v.index.(vectorBatchTransaction); ok {
-		return transaction.applyVectorBatch(changes, commit)
-	}
-	if len(changes) == 0 {
-		return commit()
-	}
-	batcher, writable := v.index.(VectorBatcher)
-	if !writable {
-		for _, change := range changes {
-			if !change.Delete {
-				return ErrVectorBackendReadOnly
-			}
-		}
-		return commit()
-	}
-	if err := commit(); err != nil {
-		return err
-	}
-	return batcher.ApplyVectorChanges(changes)
-}
-
-func (v *vectorState) snapshot(snapshot *index.Snapshot) (VectorIndex, error) {
-	if v.embedded != nil {
-		return v.embedded.OpenSnapshot(snapshot)
-	}
-	if snapshotter, ok := v.index.(VectorSnapshotter); ok {
-		return snapshotter.SnapshotVectorIndex(), nil
-	}
-	if ready, ok := v.index.(vectorReadyChecker); ok {
-		if err := ready.checkVectorReady(); err != nil {
-			return nil, err
-		}
-	}
-	if backend, ok := v.config.VectorBackend.(readOnlyVectorBackend); ok {
-		return backend.openReadOnly(v.config)
-	}
-	return v.open()
+	v.fields, err = v.embedded.VectorFieldSpecs(snapshot)
+	return err
 }
 
 func (v *vectorState) batch(batch *index.Batch, commit func() error) error {
-	return v.write(batch, commit, false)
-}
-
-func (v *vectorState) stage(batch *index.Batch, commit func() error) error {
-	return v.write(batch, commit, true)
-}
-
-func (v *vectorState) write(batch *index.Batch, commit func() error, deferred bool) error {
-	if v.embedded != nil || v.index != nil {
+	if v.embedded != nil {
 		v.mu.Lock()
 		defer v.mu.Unlock()
 	}
 	if v.closed.Load() {
 		return segment.ErrClosed
 	}
-	changes, err := v.changes(batch)
-	if err != nil {
-		return err
-	}
-	if !deferred {
-		if _, ok := v.index.(vectorBatchTransaction); ok {
-			return v.commit(changes, commit)
+	if v.embedded == nil {
+		hasVectors, err := batchContainsVectors(batch)
+		if hasVectors {
+			return ErrVectorUnsupported
 		}
-	}
-	fields := v.fields
-	if len(changes) > 0 {
-		fields, err = mergeVectorFieldSpecs(changes, fields)
 		if err != nil {
 			return err
 		}
+		return commit()
 	}
-	if deferred {
-		err = commit()
-		if err == nil && v.index != nil {
-			v.pending = append(v.pending, changes...)
-		}
-	} else {
-		err = v.commit(changes, commit)
+	changes, err := vectorChangesForBatch(batch)
+	if err != nil {
+		return err
 	}
-	if err == nil && len(changes) > 0 {
-		v.fields = fields
+	if err := validatePublicVectorChanges(changes); err != nil {
+		return err
 	}
-	return err
-}
-
-func (v *vectorState) finish(commit func() error) error {
-	if _, ok := v.index.(vectorBatchTransaction); ok {
-		return v.commit(v.pending, commit)
+	if len(changes) == 0 {
+		return commit()
+	}
+	fields, err := mergeVectorFieldSpecs(changes, v.fields)
+	if err != nil {
+		return err
 	}
 	if err := commit(); err != nil {
 		return err
 	}
-	return v.commit(v.pending, func() error { return nil })
+	v.fields = fields
+	return nil
 }
 
 func (v *vectorState) reader(writer *index.Writer) (*index.Snapshot, VectorIndex, error) {
-	if v.embedded != nil || v.index != nil {
+	if v.embedded != nil {
 		v.mu.Lock()
 		defer v.mu.Unlock()
 	}
@@ -371,31 +236,16 @@ func (v *vectorState) reader(writer *index.Writer) (*index.Snapshot, VectorIndex
 	if err != nil {
 		return nil, nil, err
 	}
-	vector, err := v.snapshot(text)
+	vector, err := openVectorSnapshot(v.embedded, text)
 	if err != nil {
-		if text != nil {
-			_ = text.Close()
-		}
+		_ = text.Close()
 		return nil, nil, err
 	}
 	return text, vector, nil
 }
 
-func (v *vectorState) checkpoint() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed.Load() {
-		return segment.ErrClosed
-	}
-	if checkpointer, ok := v.index.(VectorCheckpointer); ok {
-		return checkpointer.Checkpoint()
-	}
-	return nil
-}
-
-func (v *vectorState) close() error {
+func (v *vectorState) close() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.closed.Store(true)
-	return closeVectorIndex(v.index)
 }

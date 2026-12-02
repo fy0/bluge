@@ -16,7 +16,6 @@ package bluge
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -28,7 +27,7 @@ import (
 type Writer struct {
 	config Config
 	chill  *index.Writer
-	vector vectorCoordinator
+	vector *vectorState
 
 	batchSlots     chan struct{}
 	closeCh        chan struct{}
@@ -49,26 +48,24 @@ func OpenWriter(config Config) (*Writer, error) {
 		return nil, fmt.Errorf("merge buffer size must be at least 1 byte")
 	}
 
+	vector, err := openVectorCoordinator(config)
+	if err != nil {
+		return nil, err
+	}
 	rv := &Writer{
 		config:  config,
+		vector:  vector,
 		closeCh: make(chan struct{}),
 	}
 	if config.maxConcurrentBatches > 0 {
 		rv.batchSlots = make(chan struct{}, config.maxConcurrentBatches)
 	}
 
-	var err error
 	rv.chill, err = index.OpenWriter(config.indexConfigForWriting())
 	if err != nil {
 		return nil, fmt.Errorf("error opening index: %w", err)
 	}
-	rv.vector, err = openVectorCoordinator(config)
-	if err != nil {
-		_ = rv.chill.Close()
-		return nil, err
-	}
 	if err := rv.vector.initialize(rv.chill); err != nil {
-		_ = rv.vector.close()
 		_ = rv.chill.Close()
 		return nil, err
 	}
@@ -190,16 +187,12 @@ func (w *Writer) DeletionBacklog() index.DeletionBacklog {
 	return w.chill.DeletionBacklog()
 }
 
-// CheckpointVectors persists vector changes for backends that support checkpoints.
-func (w *Writer) CheckpointVectors() error {
-	return w.vector.checkpoint()
-}
-
 func (w *Writer) Close() error {
 	// The index's close signal is sent only after active mutations have drained.
 	// Wake admission waiters immediately, then reuse that existing drain lifecycle.
 	w.closeOnce.Do(func() { close(w.closeCh) })
-	return errors.Join(w.vector.close(), w.chill.Close())
+	w.vector.close()
+	return w.chill.Close()
 }
 
 func (w *Writer) Reader() (*Reader, error) {

@@ -11,6 +11,7 @@ package bluge
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 )
@@ -30,20 +31,44 @@ func TestDefaultVectorBackendUnsupported(t *testing.T) {
 }
 
 func TestVectorFieldRequiresConfiguredBackend(t *testing.T) {
-	writer, err := OpenWriter(InMemoryOnlyConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Close()
-	err = writer.Insert(NewDocument("doc").AddField(
-		NewVectorField("embedding", []float32{1, 0})))
-	if !errors.Is(err, ErrVectorUnsupported) {
-		t.Fatalf("expected ErrVectorUnsupported, got %v", err)
+	for _, backend := range []VectorBackend{nil, unsupportedVectorBackend{}} {
+		writer, err := OpenWriter(InMemoryOnlyConfig().WithVectorBackend(backend))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = writer.Insert(NewDocument("doc").AddField(
+			NewVectorField("embedding", []float32{1, 0})))
+		if closeErr := writer.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !errors.Is(err, ErrVectorUnsupported) {
+			t.Fatalf("expected ErrVectorUnsupported, got %v", err)
+		}
 	}
 }
 
-func TestFlatVectorValidationHappensBeforeTextBatch(t *testing.T) {
-	config := InMemoryOnlyConfig().WithVectorBackend(NewFlatVectorBackend(""))
+type unknownVectorBackend struct{}
+
+func (unknownVectorBackend) Name() string { return vectorBackendUnsupportedName }
+
+func (unknownVectorBackend) Open(Config) (VectorIndex, error) { return nil, nil }
+
+func TestUnknownVectorBackendIsRejected(t *testing.T) {
+	config := DefaultConfig(filepath.Join(t.TempDir(), "index")).WithVectorBackend(unknownVectorBackend{})
+	if _, err := OpenWriter(config); !errors.Is(err, ErrVectorUnsupported) {
+		t.Fatalf("OpenWriter: expected ErrVectorUnsupported, got %v", err)
+	}
+	if _, err := OpenOfflineWriter(config, 1, 2); !errors.Is(err, ErrVectorUnsupported) {
+		t.Fatalf("OpenOfflineWriter: expected ErrVectorUnsupported, got %v", err)
+	}
+	if _, err := OpenReader(config); !errors.Is(err, ErrVectorUnsupported) {
+		t.Fatalf("OpenReader: expected ErrVectorUnsupported, got %v", err)
+	}
+}
+
+func TestEmbeddedFlatVectorValidationHappensBeforeTextBatch(t *testing.T) {
+	t.Setenv("BLUGE_USEARCH_LIBRARY_PATH", "")
+	config := InMemoryOnlyConfig().WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	writer, err := OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)
@@ -53,8 +78,10 @@ func TestFlatVectorValidationHappensBeforeTextBatch(t *testing.T) {
 		NewVectorField("embedding", []float32{1, 0}))); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.Insert(NewDocument("invalid").AddField(
-		NewVectorField("embedding", []float32{1, 0, 0}))); !errors.Is(err, ErrVectorInvalidDimension) {
+	batch := NewBatch()
+	batch.Insert(NewDocument("text-in-rejected-batch"))
+	batch.Insert(NewDocument("invalid").AddField(NewVectorField("embedding", []float32{1, 0, 0})))
+	if err := writer.Batch(batch); !errors.Is(err, ErrVectorInvalidDimension) {
 		t.Fatalf("expected ErrVectorInvalidDimension, got %v", err)
 	}
 
@@ -72,10 +99,10 @@ func TestFlatVectorValidationHappensBeforeTextBatch(t *testing.T) {
 	}
 }
 
-func TestFlatVectorSearchPersistsUpdatesAndFilters(t *testing.T) {
+func TestEmbeddedFlatVectorSearchPersistsUpdatesAndFilters(t *testing.T) {
+	t.Setenv("BLUGE_USEARCH_LIBRARY_PATH", "")
 	indexPath := filepath.Join(t.TempDir(), "index")
-	vectorPath := filepath.Join(t.TempDir(), "vectors.sidecar")
-	config := DefaultConfig(indexPath).WithVectorBackend(NewFlatVectorBackend(vectorPath))
+	config := DefaultConfig(indexPath).WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 
 	writer, err := OpenWriter(config)
 	if err != nil {
@@ -134,10 +161,13 @@ func TestFlatVectorSearchPersistsUpdatesAndFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertVectorIDs(t, hits, "red")
+	if hits[0].Score != 1 {
+		t.Fatalf("reopened vector score = %v, want 1", hits[0].Score)
+	}
 }
 
-func TestVectorFieldDoesNotEnterTextSegment(t *testing.T) {
-	config := InMemoryOnlyConfig().WithVectorBackend(NewFlatVectorBackend(""))
+func TestVectorFieldDoesNotIndexTextTerms(t *testing.T) {
+	config := InMemoryOnlyConfig().WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	writer, err := OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)
@@ -152,21 +182,22 @@ func TestVectorFieldDoesNotEnterTextSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	fields, err := reader.Fields()
+	terms, err := reader.DictionaryIterator("embedding", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range fields {
-		if field == "embedding" {
-			t.Fatalf("vector field leaked into text segment fields: %v", fields)
-		}
+	term, err := terms.Next()
+	if err := errors.Join(err, terms.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if term != nil {
+		t.Fatalf("vector field indexed a text term: %v", term)
 	}
 }
 
 func TestOfflineVectorChangesCommitAfterSegmentBuild(t *testing.T) {
 	indexPath := filepath.Join(t.TempDir(), "index")
-	vectorPath := filepath.Join(t.TempDir(), "vectors.sidecar")
-	config := DefaultConfig(indexPath).WithVectorBackend(NewFlatVectorBackend(vectorPath))
+	config := DefaultConfig(indexPath).WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	offline, err := OpenOfflineWriter(config, 1, 2)
 	if err != nil {
 		t.Fatal(err)

@@ -286,13 +286,14 @@ func TestUSearchVectorIndexBatchesAndCoalescesMutations(t *testing.T) {
 		indices:  make(map[string]unsafe.Pointer),
 	}
 	defer vectorIndex.Close()
+	commit := func() error { return nil }
 
-	err := vectorIndex.ApplyVectorChanges([]VectorChange{
+	err := vectorIndex.applyVectorBatch([]VectorChange{
 		{ID: "one", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
 		{ID: "two", Field: "embedding", Vector: []float32{0, 1}, Similarity: VectorCosine},
 		{ID: "one", Field: "embedding", Vector: []float32{0.25, 0.75}, Similarity: VectorCosine},
 		{ID: "two", Delete: true},
-	})
+	}, commit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,18 +318,18 @@ func TestUSearchVectorIndexBatchesAndCoalescesMutations(t *testing.T) {
 	if !reflect.DeepEqual(handle.vectors, map[uint64][]float32{1: {0.25, 0.75}}) {
 		t.Fatalf("unexpected final native vectors: %v", handle.vectors)
 	}
-	if err := vectorIndex.ApplyVectorChanges([]VectorChange{
+	if err := vectorIndex.applyVectorBatch([]VectorChange{
 		{ID: "three", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
 		{ID: "three", Field: "embedding", Vector: []float32{0, 1}, Similarity: VectorCosine},
 		{ID: "four", Field: "embedding", Vector: []float32{1, 0}, Similarity: VectorCosine},
 		{ID: "four", Delete: true},
-	}); err != nil {
+	}, commit); err != nil {
 		t.Fatal(err)
 	}
 	if len(api.removeBatchKeys) != 0 || api.compactCalls != 0 {
 		t.Fatalf("new key caused removals %v and %d compactions", api.removeBatchKeys, api.compactCalls)
 	}
-	if err := vectorIndex.ApplyVectorChanges([]VectorChange{{ID: "one", Delete: true}}); err != nil {
+	if err := vectorIndex.applyVectorBatch([]VectorChange{{ID: "one", Delete: true}}, commit); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(api.removeBatchKeys, [][]uint64{{1}}) || api.compactCalls != 1 {

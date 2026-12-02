@@ -31,10 +31,8 @@ the indexing and search hot paths.
 | Scenario | API or backend | Storage and lifecycle |
 |---|---|---|
 | Text search | `Writer` / `Reader` | Pure-Go BM25 indexing and search; no native library required. |
-| Segment-integrated chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; small segments can use exact search and larger ones use HNSW. |
-| Global sidecar ANN | `USearchVectorBackend` | One global vector index per field, persisted alongside the text index. |
-| Independent embedding models | `Collection` (experimental) | One shared BM25 corpus with named vector spaces, selected-model readers, and independent vector publication and reclamation. |
-| Exact vector baseline | `FlatVectorBackend` or Collection with `VectorStorage: "flat"` | Exact search with a cgo-free backend. |
+| Vector search and independent embedding models | `Collection` | One shared BM25 corpus with named vector spaces, independent publication, and a choice of `usearch` (HNSW) or `flat` (exact search). |
+| Single-directory chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; `WithFlatThreshold` enables exact search for small segments. |
 
 ### Performance Comparison
 
@@ -267,18 +265,16 @@ API and zapx vector section extension points remain available.  The default
 build does not require FAISS or cgo and returns `ErrVectorUnsupported` unless an
 application supplies a vector backend.
 
-The repository also includes opt-in vector backends. `FlatVectorBackend` is a
-cgo-free exact baseline with sidecar persistence, updates, deletes, and Bluge
-query filters. `USearchVectorBackend` is the first ANN integration. On 64-bit
-Windows, Linux, and macOS it loads a separately-built USearch 2.26 native
-library through `purego`, so the Go package remains buildable and runnable with
-`CGO_ENABLED=0`. See the [vector
-search selection and implementation notes](docs/vector-search-selection.md) and
-the [USearch native adapter instructions](usearch-ffi/README.md) before
-deploying the ANN backend.
+Use `Collection` for vector search with independently published embeddings and
+one shared text index. Its named vector spaces support `usearch` for HNSW and
+`flat` for pure-Go exact search. HNSW loads a separately built native library
+through `purego` on amd64 and arm64 Windows, Linux, and macOS, with no cgo
+requirement. See the [USearch native adapter instructions](usearch-ffi/README.md)
+before deploying HNSW.
 
-`EmbeddedUSearchVectorBackend` stores vectors and their local-doc mapping in
-the zapx vector section, without per-field `.usearch` sidecars. Enable exact
+For a single index directory with `Writer` and `Reader`, use
+`EmbeddedUSearchVectorBackend`. It stores vectors and their local document
+mapping in the same zapx segments as the text index. Enable exact
 Flat payloads for segments below the recommended 2,048-vector threshold with
 `WithFlatThreshold(bluge.DefaultEmbeddedFlatThreshold)`; segments at or above
 the threshold use HNSW. The default threshold is zero (HNSW-only writes), but
@@ -295,7 +291,7 @@ to reduce segment fan-out.
 For RAG ingestion, one Bluge `Document` should represent one chunk, matching
 the row model used by LanceDB and zvec. Give the chunk its own `_id`, index the
 chunk text for BM25, and store `source_id`, chunk position, and other metadata
-on that same document. With the embedded or sidecar backends, attach its
+on that same document. With the embedded backend, attach its
 embedding as a vector field. With `Collection`, write text once and publish
 embeddings separately to named vector spaces using the matching document
 revision. Text and ANN results then fuse on the same chunk ID; the full source
@@ -303,7 +299,7 @@ normally remains in an external source store instead of being indexed a second
 time. Bluge does not split source material or run an embedding model.
 
 `Writer.InsertMany` and `Writer.UpdateMany` submit a slice of documents as one
-text-index batch and one vector mutation batch. `OfflineWriter.InsertMany`
+index batch, including any embedded vectors. `OfflineWriter.InsertMany`
 groups a large initial corpus by its configured batch size and is preferred for
 bulk construction. Native USearch additions cross the FFI boundary in bounded
 row-major batches rather than one call per vector. The default text-only path
@@ -333,7 +329,7 @@ by `go build`.
 
 ### Independent Vector Spaces
 
-The experimental `Collection` API shares one BM25 corpus across independently
+The `Collection` API shares one BM25 corpus across independently
 published embedding models. `collection.Reader("model-a")` and
 `OpenCollectionReader(config, "model-a")` select and pin only the named spaces.
 `UpsertDocuments(documents, versions...)` accepts explicit embedding-input

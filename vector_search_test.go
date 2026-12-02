@@ -11,11 +11,12 @@ package bluge
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 )
 
 func TestVectorSearchRequestAndHybridSearch(t *testing.T) {
-	config := InMemoryOnlyConfig().WithVectorBackend(NewFlatVectorBackend(""))
+	config := InMemoryOnlyConfig().WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	writer, err := OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +84,7 @@ func TestVectorSearchRequestAndHybridSearch(t *testing.T) {
 }
 
 func TestSearchRequestValidation(t *testing.T) {
-	config := InMemoryOnlyConfig().WithVectorBackend(NewFlatVectorBackend(""))
+	config := InMemoryOnlyConfig().WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	writer, err := OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)

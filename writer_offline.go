@@ -26,7 +26,7 @@ import (
 type OfflineWriter struct {
 	config Config
 	writer *index.WriterOffline
-	vector vectorCoordinator
+	vector *vectorState
 
 	batchSize  int
 	batch      *index.Batch
@@ -41,23 +41,22 @@ func OpenOfflineWriter(config Config, batchSize, maxSegmentsToMerge int) (*Offli
 	if maxSegmentsToMerge < 2 {
 		return nil, fmt.Errorf("max segments to merge must be at least 2")
 	}
+	vector, err := openVectorCoordinator(config)
+	if err != nil {
+		return nil, err
+	}
 	rv := &OfflineWriter{
 		config:    config,
+		vector:    vector,
 		batchSize: batchSize,
 		batch:     index.NewBatch(),
 	}
 
-	var err error
 	rv.writer, err = index.OpenOfflineWriterWithMergeMax(
 		config.indexConfigForWriting(), maxSegmentsToMerge)
 	if err != nil {
 		return nil, fmt.Errorf("error opening index: %w", err)
 	}
-	rv.vector, err = openVectorCoordinator(config)
-	if err != nil {
-		return nil, errors.Join(err, rv.writer.Abort())
-	}
-
 	return rv, nil
 }
 
@@ -106,7 +105,7 @@ func (w *OfflineWriter) flushBatch() error {
 	if w.batchCount == 0 {
 		return nil
 	}
-	if err := w.vector.stage(w.batch, func() error { return w.writer.Batch(w.batch) }); err != nil {
+	if err := w.vector.batch(w.batch, func() error { return w.writer.Batch(w.batch) }); err != nil {
 		return err
 	}
 	w.batch.Reset()
@@ -123,15 +122,5 @@ func (w *OfflineWriter) Close() error {
 	if w.batchCount > 0 {
 		batchErr = w.flushBatch()
 	}
-	var closedWriter bool
-	commitErr := w.vector.finish(func() error {
-		closedWriter = true
-		return w.writer.Close()
-	})
-	closeVecErr := w.vector.close()
-	var abortErr error
-	if !closedWriter {
-		abortErr = w.writer.Abort()
-	}
-	return errors.Join(batchErr, commitErr, closeVecErr, abortErr)
+	return errors.Join(batchErr, w.writer.Close())
 }

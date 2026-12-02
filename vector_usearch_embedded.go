@@ -39,6 +39,18 @@ func (b *EmbeddedUSearchVectorBackend) WithLibraryPath(path string) *EmbeddedUSe
 	return &copy
 }
 
+func (b *EmbeddedUSearchVectorBackend) HardwareAcceleration() (USearchHardwareInfo, error) {
+	api, err := loadUSearchAPI(b.libraryPath)
+	if err != nil {
+		return USearchHardwareInfo{}, err
+	}
+	probe := api.(usearchHardwareAPI)
+	return USearchHardwareInfo{
+		Compiled:  probe.hardwareAccelerationCompiled(),
+		Available: probe.hardwareAccelerationAvailable(),
+	}, nil
+}
+
 // WithOptions returns a copy configured to build and merge new vector payloads with options.
 func (b *EmbeddedUSearchVectorBackend) WithOptions(options USearchVectorOptions) *EmbeddedUSearchVectorBackend {
 	copy := *b

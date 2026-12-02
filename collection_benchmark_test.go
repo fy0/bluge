@@ -30,7 +30,7 @@ var collectionBenchDims = flag.Int("collection-bench-dims", 768, "float32 dimens
 var collectionBenchBatch = flag.Int("collection-bench-batch", 10000, "documents per initial batch")
 var collectionBenchRounds = flag.Int("collection-bench-rounds", 20, "update rounds, each replacing 1 percent")
 var collectionBenchQueries = flag.Int("collection-bench-queries", 64, "independent queries per model, three timed passes")
-var collectionBenchCases = flag.String("collection-bench-cases", "embedded,sidecar,collection", "comma-separated backends")
+var collectionBenchCases = flag.String("collection-bench-cases", "embedded,collection", "comma-separated backends")
 
 type storageBenchConfig struct {
 	Root, Backend, Library                                       string
@@ -126,7 +126,7 @@ func TestCollectionStorageBenchmark(t *testing.T) {
 		t.Fatal("output must be a new directory:", err)
 	}
 	for _, backend := range strings.Split(*collectionBenchCases, ",") {
-		if backend != "embedded" && backend != "sidecar" && backend != "collection" {
+		if backend != "embedded" && backend != "collection" {
 			t.Fatal("unknown backend", backend)
 		}
 		for _, models := range []int{1, 2} {
@@ -142,11 +142,8 @@ func TestCollectionStorageBenchmark(t *testing.T) {
 func storageBenchTextConfig(c storageBenchConfig) Config {
 	cfg := DefaultConfig(filepath.Join(c.Root, "data", "text"))
 	cfg.indexConfig.MergePlanOptions.CalcBudget = func(int64, int64, *mergeplan.Options) int { return math.MaxInt }
-	switch c.Backend {
-	case "embedded":
+	if c.Backend == "embedded" {
 		cfg = cfg.WithVectorBackend(&EmbeddedUSearchVectorBackend{libraryPath: c.Library, options: c.Options})
-	case "sidecar":
-		cfg = cfg.WithVectorBackend(NewUSearchVectorBackendWithOptions(filepath.Join(c.Root, "data", "vectors"), c.Options).WithLibraryPath(c.Library))
 	}
 	return cfg
 }
@@ -208,7 +205,7 @@ func storageBenchRun(t *testing.T, cfg storageBenchConfig) {
 	if err := os.MkdirAll(cfg.Root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	info, err := NewUSearchVectorBackendWithLibrary("unused", cfg.Library).HardwareAcceleration()
+	info, err := NewEmbeddedUSearchVectorBackend().WithLibraryPath(cfg.Library).HardwareAcceleration()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,31 +532,21 @@ func storageBenchQueryWorker(t *testing.T, path string) {
 		for id := range changes {
 			changes[id] = VectorChange{ID: storageBenchID(id), Field: field, Similarity: VectorCosine, Vector: storageBenchVector(c, id, revisions[id], m, false)}
 		}
-		if err := flat.ApplyVectorChanges(changes); err != nil {
+		if err := flat.applyVectorBatch(changes, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 		// Validate persisted global-index key/value identity after timing. Recall
 		// alone can hide lost or misassigned vectors after native compaction.
-		var native *usearchVectorIndex
-		var delta map[Identifier][]float32
 		if collection != nil {
 			view := collection.views[field].vector.(*collectionVectorView)
-			native, _ = view.raw.(*usearchVectorIndex)
-			delta = view.deltaLive
-		} else {
-			native, _ = reader.vector.(*usearchVectorIndex)
-		}
-		if c.Backend != "embedded" && native == nil {
-			t.Fatal("global native vector validation was not performed")
-		}
-		if native != nil {
-			handle := native.indices[field]
-			if collection == nil && native.api.size(handle) != c.Documents {
-				t.Fatalf("native count=%d, expected %d", native.api.size(handle), c.Documents)
+			native, ok := view.raw.(*usearchVectorIndex)
+			if !ok {
+				t.Fatal("Collection native vector validation was not performed")
 			}
+			handle := native.indices[field]
 			buffer := make([]float32, c.Dimensions)
 			for _, change := range changes {
-				actual, covered := delta[change.ID]
+				actual, covered := view.deltaLive[change.ID]
 				if !covered {
 					key := native.manifest.IDs[string(change.ID)]
 					if key == 0 || native.api.get(handle, key, buffer) != 0 {
@@ -649,10 +636,6 @@ func storageBenchDisk(t *testing.T, c storageBenchConfig) storageBenchBytes {
 			} else {
 				b.Text += n
 			}
-		case c.Backend == "sidecar" && strings.HasSuffix(name, ".usearch"):
-			b.CurrentVector += n
-		case c.Backend == "sidecar" && name == "metadata.json":
-			b.CurrentMetadata += n
 		case c.Backend == "collection" && storageBenchCollectionPayload(name):
 			gen, _, err := collectionFileGeneration(name)
 			if err != nil {

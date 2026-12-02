@@ -38,15 +38,18 @@ type Reader struct {
 }
 
 func OpenReader(config Config) (*Reader, error) {
+	backend, err := configuredSegmentVectorBackend(config.VectorBackend)
+	if err != nil {
+		return nil, err
+	}
 	rv := &Reader{
 		config: config,
 	}
-	var err error
 	rv.reader, err = index.OpenReader(config.indexConfig)
 	if err != nil {
 		return nil, fmt.Errorf("error opening index: %w", err)
 	}
-	rv.vector, err = newVectorState(config).snapshot(rv.reader)
+	rv.vector, err = openVectorSnapshot(backend, rv.reader)
 	if err != nil {
 		_ = rv.reader.Close()
 		return nil, err

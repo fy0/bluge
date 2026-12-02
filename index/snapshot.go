@@ -58,6 +58,8 @@ type Snapshot struct {
 	fieldTFRs map[string][]*postingsIterator // keyed by field, recycled TFR's
 }
 
+func (i *Snapshot) Epoch() uint64 { return i.epoch }
+
 func (i *Snapshot) Segments() []SegmentSnapshot {
 	rv := make([]SegmentSnapshot, len(i.segment))
 	for j := range i.segment {

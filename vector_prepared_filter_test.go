@@ -5,6 +5,7 @@ package bluge
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 
@@ -235,15 +236,17 @@ func TestPreparedVectorFilterRejectsClosedReader(t *testing.T) {
 	}
 }
 
-// TestPreparedVectorFilterFlatBackend checks the identifier-based backends:
-// the filter is frozen into an identifier set at preparation time, so mutating
-// the original query afterwards cannot change the results.
-func TestPreparedVectorFilterFlatBackend(t *testing.T) {
-	config := InMemoryOnlyConfig().WithVectorBackend(NewFlatVectorBackend(""))
+func TestPreparedVectorFilterEmbeddedFlat(t *testing.T) {
+	config := InMemoryOnlyConfig().WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 	writer, err := OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	documents := []*Document{
 		NewDocument("alpha").AddField(NewKeywordField("group", "g0")).
 			AddField(NewVectorField("embedding", []float32{1, 0})),

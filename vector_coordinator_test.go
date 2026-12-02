@@ -2,6 +2,7 @@ package bluge
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 )
@@ -11,7 +12,7 @@ func TestOfflineVectorSchemaRejectedBeforeText(t *testing.T) {
 		t.Run(string(metric), func(t *testing.T) {
 			root := t.TempDir()
 			config := DefaultConfig(filepath.Join(root, "text")).
-				WithVectorBackend(NewFlatVectorBackend(filepath.Join(root, "vectors")))
+				WithVectorBackend(NewEmbeddedUSearchVectorBackend().WithFlatThreshold(math.MaxInt))
 			writer, err := OpenOfflineWriter(config, 1, 2)
 			if err != nil {
 				t.Fatal(err)

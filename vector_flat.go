@@ -31,30 +31,6 @@ const (
 	maxVectorBlobSize     = 64 << 20
 )
 
-type FlatVectorBackend struct {
-	path   string
-	mu     sync.Mutex
-	memory *flatVectorIndex
-}
-
-func NewFlatVectorBackend(path string) *FlatVectorBackend {
-	return &FlatVectorBackend{path: path}
-}
-
-func (b *FlatVectorBackend) Name() string { return vectorBackendFlatName }
-
-func (b *FlatVectorBackend) Open(_ Config) (VectorIndex, error) {
-	if b.path == "" {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.memory == nil {
-			b.memory = newFlatVectorIndex("")
-		}
-		return b.memory, nil
-	}
-	return loadFlatVectorIndex(b.path)
-}
-
 type flatVectorRecord struct {
 	vector     []float32
 	similarity VectorSimilarity
@@ -85,33 +61,12 @@ func loadFlatVectorIndex(path string) (*flatVectorIndex, error) {
 		return nil, err
 	}
 	if err := index.decode(data); err != nil {
-		return nil, fmt.Errorf("decode vector sidecar %q: %w", path, err)
+		return nil, fmt.Errorf("decode flat vector index %q: %w", path, err)
 	}
 	return index, nil
 }
 
 func (f *flatVectorIndex) Close() error { return nil }
-
-func (f *flatVectorIndex) SnapshotVectorIndex() VectorIndex {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return &flatVectorIndex{vectors: f.vectors, specs: f.specs}
-}
-
-func (f *flatVectorIndex) vectorFieldSpecs() map[string]VectorFieldSpec {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return maps.Clone(f.specs)
-}
-
-func (f *flatVectorIndex) ApplyVectorChanges(changes []VectorChange) error {
-	if err := validatePublicVectorChanges(changes); err != nil {
-		return err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.applyVectorBatchLocked(changes, func() error { return nil })
-}
 
 func (f *flatVectorIndex) applyVectorBatch(changes []VectorChange, commit func() error) error {
 	if len(changes) == 0 {
@@ -119,10 +74,6 @@ func (f *flatVectorIndex) applyVectorBatch(changes []VectorChange, commit func()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.applyVectorBatchLocked(changes, commit)
-}
-
-func (f *flatVectorIndex) applyVectorBatchLocked(changes []VectorChange, commit func() error) error {
 	if _, err := mergeVectorFieldSpecs(changes, f.specs); err != nil {
 		return err
 	}
@@ -478,7 +429,7 @@ func (f *flatVectorIndex) decode(data []byte) error {
 		}
 	}
 	if reader.Len() != 0 {
-		return fmt.Errorf("trailing bytes in vector sidecar")
+		return fmt.Errorf("trailing bytes in flat vector index")
 	}
 	return nil
 }

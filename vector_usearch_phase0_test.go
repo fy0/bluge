@@ -45,7 +45,6 @@ func TestUSearchPhase0NativeQuantization(t *testing.T) {
 		name string
 		run  func(*testing.T, string, USearchVectorOptions) int64
 	}{
-		{"sidecar", phase0Sidecar},
 		{"embedded", phase0Embedded},
 		{"collection", phase0Collection},
 	} {
@@ -63,7 +62,7 @@ func TestUSearchPhase0NativeQuantization(t *testing.T) {
 	}
 }
 
-func phase0WriteVectors(t *testing.T, config Config, initial, checkpoint bool) {
+func phase0WriteVectors(t *testing.T, config Config, initial bool) {
 	t.Helper()
 	writer, err := OpenWriter(config)
 	phase0Check(t, err)
@@ -78,9 +77,6 @@ func phase0WriteVectors(t *testing.T, config Config, initial, checkpoint bool) {
 		updated := NewDocument(string(phase0IDs[0])).AddField(NewVectorField(embeddedBenchField, phase0Vector(1)))
 		phase0Check(t, writer.UpdateMany([]*Document{updated}))
 		phase0Check(t, writer.Delete(phase0IDs[1]))
-	}
-	if checkpoint {
-		phase0Check(t, writer.CheckpointVectors())
 	}
 }
 
@@ -104,30 +100,12 @@ func phase0ReadVectors(t *testing.T, config Config, updated bool, inspect func(*
 	}
 }
 
-func phase0Sidecar(t *testing.T, library string, options USearchVectorOptions) int64 {
-	t.Helper()
-	root := t.TempDir()
-	sidecar := filepath.Join(root, "vectors")
-	config := DefaultConfig(filepath.Join(root, "text"))
-	write := config.WithVectorBackend(NewUSearchVectorBackendWithOptions(sidecar, options).WithLibraryPath(library))
-	read := config.WithVectorBackend(NewUSearchVectorBackendWithLibrary(sidecar, library))
-	phase0WriteVectors(t, write, true, true)
-	manifest, err := readUsearchManifest(sidecar)
-	phase0Check(t, err)
-	info, err := os.Stat(usearchGenerationFieldPath(sidecar, embeddedBenchField, manifest.Generation))
-	phase0Check(t, err)
-	phase0ReadVectors(t, read, false, nil)
-	phase0WriteVectors(t, write, false, true)
-	phase0ReadVectors(t, read, true, nil)
-	return info.Size()
-}
-
 func phase0Embedded(t *testing.T, library string, options USearchVectorOptions) int64 {
 	t.Helper()
 	backend := NewEmbeddedUSearchVectorBackend().WithLibraryPath(library)
 	config := DefaultConfig(t.TempDir())
 	write, read := config.WithVectorBackend(backend.WithOptions(options)), config.WithVectorBackend(backend)
-	phase0WriteVectors(t, write, true, false)
+	phase0WriteVectors(t, write, true)
 	var size int64
 	phase0ReadVectors(t, read, false, func(reader *Reader) {
 		source := reader.vector.(*embeddedUSearchVectorIndex).fields[embeddedBenchField][0].payload
@@ -140,7 +118,7 @@ func phase0Embedded(t *testing.T, library string, options USearchVectorOptions) 
 			t.Fatalf("unexpected merged payload: %v, %d bytes", merged.DocIDs, len(merged.Data))
 		}
 	})
-	phase0WriteVectors(t, write, false, false)
+	phase0WriteVectors(t, write, false)
 	phase0ReadVectors(t, read, true, nil)
 	return size
 }
