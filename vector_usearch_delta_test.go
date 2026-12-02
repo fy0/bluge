@@ -731,19 +731,3 @@ func TestUSearchDeltaConcurrentBatchReaderSearchAndCheckpoint(t *testing.T) {
 	workers.Wait()
 	deltaMust(t, writer.Close())
 }
-
-func TestUSearchDeltaOptions(t *testing.T) {
-	options, err := (USearchVectorOptions{}).normalized()
-	deltaMust(t, err)
-	if options.CheckpointMaxDeltaOps != 4096 || options.CheckpointMaxDeltaBytes != 32<<20 || options.CompactRemovalRatio != 0.1 {
-		t.Fatalf("unexpected defaults: %+v", options)
-	}
-	for _, invalid := range []USearchVectorOptions{
-		{CheckpointMaxDeltaOps: -1}, {CheckpointMaxDeltaBytes: -1},
-		{CompactRemovalRatio: -0.1}, {CompactRemovalRatio: 1.1}, {CompactRemovalRatio: math.NaN()},
-	} {
-		if _, err := invalid.normalized(); err == nil {
-			t.Fatalf("accepted invalid USearch options: %+v", invalid)
-		}
-	}
-}

@@ -110,19 +110,22 @@ func (f *flatVectorIndex) ApplyVectorChanges(changes []VectorChange) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, err := mergeVectorFieldSpecs(changes, f.specs); err != nil {
-		return err
-	}
 	return f.applyVectorBatchLocked(changes, func() error { return nil })
 }
 
 func (f *flatVectorIndex) applyVectorBatch(changes []VectorChange, commit func() error) error {
+	if len(changes) == 0 {
+		return commit()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.applyVectorBatchLocked(changes, commit)
 }
 
 func (f *flatVectorIndex) applyVectorBatchLocked(changes []VectorChange, commit func() error) error {
+	if _, err := mergeVectorFieldSpecs(changes, f.specs); err != nil {
+		return err
+	}
 	next := flatVectorIndex{vectors: f.vectors, specs: f.specs}
 	changed := applyFlatVectorChanges(&next, changes)
 	if err := commit(); err != nil {

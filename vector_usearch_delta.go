@@ -389,17 +389,12 @@ func openUSearchVectorIndexReadOnly(api usearchNativeAPI, root string, options U
 			return nil, err
 		}
 		u, loadErr := loadUSearchVectorIndex(api, root, options, manifest, true)
+		if loadErr == nil {
+			return u, nil
+		}
 		generation, err := readUsearchGeneration(root)
-		if err == nil && generation == manifest.Generation {
-			return u, loadErr
-		}
-		if u != nil {
-			if closeErr := u.Close(); closeErr != nil {
-				return nil, errors.Join(err, closeErr)
-			}
-		}
-		if err != nil {
-			return nil, err
+		if err != nil || generation == manifest.Generation {
+			return nil, loadErr
 		}
 	}
 	return nil, errors.New("usearch checkpoint generation kept changing during read-only open")
@@ -528,9 +523,6 @@ func (u *usearchVectorIndex) applyDeltaChanges(changes []VectorChange, commit fu
 	if _, err := mergeVectorFieldSpecs(ops, u.manifest.Fields); err != nil {
 		return err
 	}
-	if u.deltaSeq == math.MaxUint64 {
-		return errors.New("usearch delta sequence exhausted")
-	}
 	seq := u.deltaSeq + 1
 	size := usearchDeltaFrameSize(ops)
 	if size > maxVectorBlobSize+usearchDeltaFrameHead || size > u.options.CheckpointMaxDeltaBytes ||
@@ -554,9 +546,6 @@ func (u *usearchVectorIndex) applyCheckpointBatch(ops []VectorChange, seq uint64
 	}
 	u.deltaSeq = seq
 	if err := u.checkpointLocked(false); err != nil {
-		if u.manifest.DeltaSeq == seq {
-			return err
-		}
 		return u.breakDelta(err)
 	}
 	return nil
@@ -690,9 +679,6 @@ func (u *usearchVectorIndex) Checkpoint() error {
 }
 
 func (u *usearchVectorIndex) checkpointLocked(forceCompact bool) error {
-	if u.manifest.Generation == math.MaxUint64 {
-		return errors.New("usearch checkpoint generation exhausted")
-	}
 	next := u.manifest
 	next.Generation++
 	next.DeltaSeq = u.deltaSeq
@@ -701,11 +687,7 @@ func (u *usearchVectorIndex) checkpointLocked(forceCompact bool) error {
 		return errors.Join(err, removeUsearchFiles(u.root, paths))
 	}
 	if err := writeUsearchManifest(u.root, next); err != nil {
-		generation, readErr := readUsearchGeneration(u.root)
-		if readErr != nil || generation != u.manifest.Generation {
-			return u.breakDelta(errors.Join(err, readErr))
-		}
-		return errors.Join(err, removeUsearchFiles(u.root, paths))
+		return u.breakDelta(err)
 	}
 	u.manifest = next
 	closeErr := u.closeDelta()

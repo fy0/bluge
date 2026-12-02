@@ -128,6 +128,10 @@ type vectorPendingReconciler interface {
 	reconcilePending(*index.Snapshot) error
 }
 
+type vectorReadyChecker interface {
+	checkVectorReady() error
+}
+
 type segmentVectorBackend interface {
 	VectorBackend
 	segment.VectorSegmentBackend
@@ -255,16 +259,14 @@ func (v *vectorState) initialize(writer *index.Writer) error {
 }
 
 func (v *vectorState) commit(changes []VectorChange, commit func() error) error {
-	if v.embedded != nil || v.index == nil || len(changes) == 0 {
-		if sidecar, ok := v.index.(*usearchVectorIndex); ok {
-			if err := sidecar.checkVectorReady(); err != nil {
-				return err
-			}
-		}
+	if v.embedded != nil || v.index == nil {
 		return commit()
 	}
 	if transaction, ok := v.index.(vectorBatchTransaction); ok {
 		return transaction.applyVectorBatch(changes, commit)
+	}
+	if len(changes) == 0 {
+		return commit()
 	}
 	batcher, writable := v.index.(VectorBatcher)
 	if !writable {
@@ -288,8 +290,8 @@ func (v *vectorState) snapshot(snapshot *index.Snapshot) (VectorIndex, error) {
 	if snapshotter, ok := v.index.(VectorSnapshotter); ok {
 		return snapshotter.SnapshotVectorIndex(), nil
 	}
-	if sidecar, ok := v.index.(*usearchVectorIndex); ok {
-		if err := sidecar.checkVectorReady(); err != nil {
+	if ready, ok := v.index.(vectorReadyChecker); ok {
+		if err := ready.checkVectorReady(); err != nil {
 			return nil, err
 		}
 	}
@@ -316,8 +318,10 @@ func (v *vectorState) write(batch *index.Batch, commit func() error, deferred bo
 	if err != nil {
 		return err
 	}
-	if sidecar, ok := v.index.(*usearchVectorIndex); ok && sidecar.deltaEnabled && !deferred {
-		return v.commit(changes, commit)
+	if !deferred {
+		if _, ok := v.index.(vectorBatchTransaction); ok {
+			return v.commit(changes, commit)
+		}
 	}
 	fields := v.fields
 	if len(changes) > 0 {
@@ -341,7 +345,7 @@ func (v *vectorState) write(batch *index.Batch, commit func() error, deferred bo
 }
 
 func (v *vectorState) finish(commit func() error) error {
-	if sidecar, ok := v.index.(*usearchVectorIndex); ok && sidecar.deltaEnabled {
+	if _, ok := v.index.(vectorBatchTransaction); ok {
 		return v.commit(v.pending, commit)
 	}
 	if err := commit(); err != nil {

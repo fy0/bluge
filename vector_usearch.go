@@ -363,13 +363,19 @@ func (u *usearchVectorIndex) ApplyVectorChanges(changes []VectorChange) error {
 	if u.deltaEnabled {
 		return u.applyDeltaChanges(changes, nil)
 	}
-	if _, err := mergeVectorFieldSpecs(changes, u.manifest.Fields); err != nil {
-		return err
-	}
 	return u.applyVectorBatchLocked(changes, func() error { return nil })
 }
 
 func (u *usearchVectorIndex) applyVectorBatch(changes []VectorChange, commit func() error) error {
+	if len(changes) == 0 {
+		u.mu.RLock()
+		err := u.checkWritableLocked()
+		u.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		return commit()
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.applyVectorBatchLocked(changes, commit)
@@ -381,6 +387,9 @@ func (u *usearchVectorIndex) applyVectorBatchLocked(changes []VectorChange, comm
 	}
 	if u.deltaEnabled {
 		return u.applyDeltaChanges(changes, commit)
+	}
+	if _, err := mergeVectorFieldSpecs(changes, u.manifest.Fields); err != nil {
+		return err
 	}
 	if err := commit(); err != nil {
 		return err
