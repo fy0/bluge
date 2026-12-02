@@ -9,6 +9,7 @@
 package bluge
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -25,14 +25,22 @@ import (
 	"github.com/fy0/bluge/internal/fsatomic"
 )
 
-const usearchManifestVersion = uint32(1)
+const (
+	usearchManifestVersion = uint32(1)
+	usearchTempPattern     = ".bluge-usearch-*"
+	usearchClosedMessage   = "usearch vector index is closed"
+	usearchCompactAction   = "compact"
+)
 
-// USearchVectorOptions controls the HNSW index created for new vector fields.
+// USearchVectorOptions controls HNSW construction and sidecar maintenance.
 // Zero values use the USearch defaults selected by this adapter.
 type USearchVectorOptions struct {
-	Connectivity    int
-	ExpansionAdd    int
-	ExpansionSearch int
+	Connectivity            int
+	ExpansionAdd            int
+	ExpansionSearch         int
+	CheckpointMaxDeltaOps   int
+	CheckpointMaxDeltaBytes int64
+	CompactRemovalRatio     float64
 }
 
 type USearchHardwareInfo struct {
@@ -42,9 +50,12 @@ type USearchHardwareInfo struct {
 
 func defaultUSearchVectorOptions() USearchVectorOptions {
 	return USearchVectorOptions{
-		Connectivity:    16,
-		ExpansionAdd:    128,
-		ExpansionSearch: 64,
+		Connectivity:            16,
+		ExpansionAdd:            128,
+		ExpansionSearch:         64,
+		CheckpointMaxDeltaOps:   4096,
+		CheckpointMaxDeltaBytes: 32 << 20,
+		CompactRemovalRatio:     0.10,
 	}
 }
 
@@ -61,6 +72,21 @@ func (o USearchVectorOptions) normalized() (USearchVectorOptions, error) {
 	}
 	if o.Connectivity < 2 || o.ExpansionAdd < 1 || o.ExpansionSearch < 1 {
 		return USearchVectorOptions{}, fmt.Errorf("usearch HNSW options must be positive")
+	}
+	if o.CheckpointMaxDeltaOps < 0 || o.CheckpointMaxDeltaBytes < 0 {
+		return USearchVectorOptions{}, errors.New("usearch checkpoint delta limits must not be negative")
+	}
+	if o.CompactRemovalRatio < 0 || o.CompactRemovalRatio > 1 || math.IsNaN(o.CompactRemovalRatio) {
+		return USearchVectorOptions{}, errors.New("usearch compact removal ratio must be between 0 and 1")
+	}
+	if o.CheckpointMaxDeltaOps == 0 {
+		o.CheckpointMaxDeltaOps = defaults.CheckpointMaxDeltaOps
+	}
+	if o.CheckpointMaxDeltaBytes == 0 {
+		o.CheckpointMaxDeltaBytes = defaults.CheckpointMaxDeltaBytes
+	}
+	if o.CompactRemovalRatio == 0 {
+		o.CompactRemovalRatio = defaults.CompactRemovalRatio
 	}
 	return o, nil
 }
@@ -98,6 +124,14 @@ func (b *USearchVectorBackend) WithLibraryPath(libraryPath string) *USearchVecto
 func (b *USearchVectorBackend) Name() string { return vectorBackendUSearchName }
 
 func (b *USearchVectorBackend) Open(_ Config) (VectorIndex, error) {
+	return b.open(false)
+}
+
+func (b *USearchVectorBackend) openReadOnly(_ Config) (VectorIndex, error) {
+	return b.open(true)
+}
+
+func (b *USearchVectorBackend) open(readOnly bool) (VectorIndex, error) {
 	if b.path == "" {
 		return nil, errors.New("usearch vector backend requires a sidecar directory")
 	}
@@ -109,7 +143,15 @@ func (b *USearchVectorBackend) Open(_ Config) (VectorIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openUSearchVectorIndex(api, b.path, options)
+	openIndex := openUSearchVectorIndex
+	if readOnly {
+		openIndex = openUSearchVectorIndexReadOnly
+	}
+	u, err := openIndex(api, b.path, options)
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 func (b *USearchVectorBackend) HardwareAcceleration() (USearchHardwareInfo, error) {
@@ -203,10 +245,12 @@ type usearchNativeAPI interface {
 }
 
 type usearchManifest struct {
-	Version uint32                     `json:"version"`
-	NextKey uint64                     `json:"next_key"`
-	IDs     map[string]uint64          `json:"ids"`
-	Fields  map[string]VectorFieldSpec `json:"fields"`
+	Version    uint32                     `json:"version"`
+	Generation uint64                     `json:"generation,omitempty"`
+	DeltaSeq   uint64                     `json:"delta_seq,omitempty"`
+	NextKey    uint64                     `json:"next_key"`
+	IDs        map[string]uint64          `json:"ids"`
+	Fields     map[string]VectorFieldSpec `json:"fields"`
 }
 
 type usearchVectorIndex struct {
@@ -219,6 +263,16 @@ type usearchVectorIndex struct {
 	reverse  map[uint64]Identifier
 	indices  map[string]unsafe.Pointer
 	closed   bool
+
+	deltaEnabled        bool
+	readOnly            bool
+	deltaFile           *os.File
+	deltaSeq            uint64
+	deltaOps            int
+	deltaBytes          int64
+	removedSinceCompact map[string]int
+	pendingRecovery     *usearchPendingBatch
+	brokenErr           error
 }
 
 func newUsearchManifest() usearchManifest {
@@ -239,32 +293,34 @@ func openUSearchVectorIndex(api usearchNativeAPI, root string,
 	if err != nil {
 		return nil, err
 	}
-	index := &usearchVectorIndex{
-		api:      api,
-		root:     root,
-		options:  options,
-		manifest: manifest,
-		reverse:  make(map[uint64]Identifier, len(manifest.IDs)),
-		indices:  make(map[string]unsafe.Pointer, len(manifest.Fields)),
+	u, err := loadUSearchVectorIndex(api, root, options, manifest, false)
+	if err != nil {
+		return nil, err
 	}
-	for rawID, key := range manifest.IDs {
-		index.reverse[key] = Identifier(rawID)
+	if err := cleanupUsearchGenerations(root, manifest.Generation); err != nil {
+		return nil, errors.Join(err, u.Close())
 	}
-	for field, spec := range manifest.Fields {
-		handle := api.open(usearchFieldPath(root, field))
+	return u, nil
+}
+
+func (u *usearchVectorIndex) loadFields() error {
+	for rawID, key := range u.manifest.IDs {
+		u.reverse[key] = Identifier(rawID)
+	}
+	for _, field := range sortedMapKeys(u.manifest.Fields) {
+		spec := u.manifest.Fields[field]
+		handle := u.api.open(usearchGenerationFieldPath(u.root, field, u.manifest.Generation))
 		if handle == nil {
-			index.destroy()
-			return nil, fmt.Errorf("open usearch field %q: native index could not be opened", field)
+			return fmt.Errorf("open usearch field %q: native index could not be opened", field)
 		}
-		if dimensions := api.dimensions(handle); dimensions != spec.Dims {
-			api.destroy(handle)
-			index.destroy()
-			return nil, fmt.Errorf("usearch field %q has %d dimensions, manifest says %d",
+		if dimensions := u.api.dimensions(handle); dimensions != spec.Dims {
+			u.api.destroy(handle)
+			return fmt.Errorf("usearch field %q has %d dimensions, manifest says %d",
 				field, dimensions, spec.Dims)
 		}
-		index.indices[field] = handle
+		u.indices[field] = handle
 	}
-	return index, nil
+	return nil
 }
 
 func (u *usearchVectorIndex) Name() string { return vectorBackendUSearchName }
@@ -277,13 +333,7 @@ func (u *usearchVectorIndex) Close() error {
 	}
 	u.closed = true
 	u.destroyLocked()
-	return nil
-}
-
-func (u *usearchVectorIndex) destroy() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.destroyLocked()
+	return u.closeDelta()
 }
 
 func (u *usearchVectorIndex) destroyLocked() {
@@ -302,11 +352,17 @@ func (u *usearchVectorIndex) vectorFieldSpecs() map[string]VectorFieldSpec {
 }
 
 func (u *usearchVectorIndex) ApplyVectorChanges(changes []VectorChange) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err := u.checkWritableLocked(); err != nil {
+		return err
+	}
 	if err := validatePublicVectorChanges(changes); err != nil {
 		return err
 	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
+	if u.deltaEnabled {
+		return u.applyDeltaChanges(changes, nil)
+	}
 	if _, err := mergeVectorFieldSpecs(changes, u.manifest.Fields); err != nil {
 		return err
 	}
@@ -320,8 +376,11 @@ func (u *usearchVectorIndex) applyVectorBatch(changes []VectorChange, commit fun
 }
 
 func (u *usearchVectorIndex) applyVectorBatchLocked(changes []VectorChange, commit func() error) error {
-	if u.closed {
-		return errors.New("usearch vector index is closed")
+	if err := u.checkWritableLocked(); err != nil {
+		return err
+	}
+	if u.deltaEnabled {
+		return u.applyDeltaChanges(changes, commit)
 	}
 	if err := commit(); err != nil {
 		return err
@@ -333,6 +392,32 @@ func (u *usearchVectorIndex) applyVectorBatchLocked(changes []VectorChange, comm
 		}
 	}
 	return writeUsearchManifest(u.root, u.manifest)
+}
+
+func (u *usearchVectorIndex) checkVectorReady() error {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.checkReadyLocked()
+}
+
+func (u *usearchVectorIndex) checkReadyLocked() error {
+	if u.closed {
+		return errors.New(usearchClosedMessage)
+	}
+	return u.brokenErr
+}
+
+func (u *usearchVectorIndex) checkWritableLocked() error {
+	if err := u.checkReadyLocked(); err != nil {
+		return err
+	}
+	if u.readOnly {
+		return ErrVectorBackendReadOnly
+	}
+	if u.pendingRecovery != nil {
+		return ErrVectorDrift
+	}
+	return nil
 }
 
 type usearchFieldChanges struct {
@@ -411,31 +496,51 @@ func (u *usearchVectorIndex) applyFieldChanges(field string, batch *usearchField
 		}
 		u.indices[field] = handle
 	}
-	if len(batch.removals) > 0 {
-		if err := u.nativeStatus(handle, u.api.removeBatch(handle, sortedMapKeys(batch.removals)), "remove batch"); err != nil {
-			return err
-		}
-		if batch.compact {
-			if err := u.nativeStatus(handle, u.api.compact(handle), "compact"); err != nil {
-				return err
-			}
-		}
+	if err := u.applyFieldRemovals(field, handle, batch); err != nil {
+		return err
 	}
-	if len(batch.additions) > 0 {
-		if err := u.nativeStatus(handle, u.api.reserve(handle, u.api.size(handle)+len(batch.additions)), "reserve batch"); err != nil {
-			return err
-		}
-		adder := newUSearchBatchAdder(u.api, handle, spec.Dims)
-		for _, key := range sortedMapKeys(batch.additions) {
-			if err := adder.Add(key, batch.additions[key]); err != nil {
-				return err
-			}
-		}
-		if err := adder.Flush(); err != nil {
-			return err
-		}
+	if err := u.applyFieldAdditions(handle, spec.Dims, batch.additions); err != nil {
+		return err
+	}
+	if u.deltaEnabled {
+		return nil
 	}
 	return u.persistField(field, handle)
+}
+
+func (u *usearchVectorIndex) applyFieldRemovals(field string, handle unsafe.Pointer, batch *usearchFieldChanges) error {
+	if len(batch.removals) == 0 {
+		return nil
+	}
+	var liveBefore int
+	if u.deltaEnabled {
+		liveBefore = u.api.size(handle)
+	}
+	if err := u.nativeStatus(handle, u.api.removeBatch(handle, sortedMapKeys(batch.removals)), "remove batch"); err != nil {
+		return err
+	}
+	if u.deltaEnabled {
+		u.removedSinceCompact[field] += liveBefore - u.api.size(handle)
+	} else if batch.compact {
+		return u.nativeStatus(handle, u.api.compact(handle), usearchCompactAction)
+	}
+	return nil
+}
+
+func (u *usearchVectorIndex) applyFieldAdditions(handle unsafe.Pointer, dims int, additions map[uint64][]float32) error {
+	if len(additions) == 0 {
+		return nil
+	}
+	if err := u.nativeStatus(handle, u.api.reserve(handle, u.api.size(handle)+len(additions)), "reserve batch"); err != nil {
+		return err
+	}
+	adder := newUSearchBatchAdder(u.api, handle, dims)
+	for _, key := range sortedMapKeys(additions) {
+		if err := adder.Add(key, additions[key]); err != nil {
+			return err
+		}
+	}
+	return adder.Flush()
 }
 
 func sortedMapKeys[K interface{ ~string | ~uint64 }, V any](values map[K]V) []K {
@@ -495,8 +600,8 @@ func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float3
 	allowed map[Identifier]struct{}) ([]VectorHit, error) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
-	if u.closed {
-		return nil, errors.New("usearch vector index is closed")
+	if err := u.checkReadyLocked(); err != nil {
+		return nil, err
 	}
 	spec, ok := u.manifest.Fields[field]
 	handle := u.indices[field]
@@ -531,17 +636,20 @@ func (u *usearchVectorIndex) searchVectorCandidates(field string, query []float3
 	}
 	hits := make([]VectorHit, 0, len(keys))
 	for i := range keys {
-		id := u.reverse[keys[i]]
+		id, exists := u.reverse[keys[i]]
+		if !exists {
+			continue
+		}
 		hits = append(hits, VectorHit{
 			ID:    id,
 			Score: usearchScore(spec.Similarity, float64(distances[i])),
 		})
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].Score == hits[j].Score {
-			return hits[i].ID < hits[j].ID
+	slices.SortFunc(hits, func(left, right VectorHit) int {
+		if order := cmp.Compare(right.Score, left.Score); order != 0 {
+			return order
 		}
-		return hits[i].Score > hits[j].Score
+		return cmp.Compare(left.ID, right.ID)
 	})
 	return hits, nil
 }
@@ -575,7 +683,11 @@ func usearchScore(similarity VectorSimilarity, distance float64) float64 {
 }
 
 func (u *usearchVectorIndex) persistField(field string, handle unsafe.Pointer) error {
-	tmp, err := os.CreateTemp(u.root, ".bluge-usearch-*")
+	return u.persistFieldAt(usearchFieldPath(u.root, field), handle, fsatomic.Replace)
+}
+
+func (u *usearchVectorIndex) persistFieldAt(path string, handle unsafe.Pointer, publish func(string, string) error) error {
+	tmp, err := os.CreateTemp(u.root, usearchTempPattern)
 	if err != nil {
 		return err
 	}
@@ -591,7 +703,7 @@ func (u *usearchVectorIndex) persistField(field string, handle unsafe.Pointer) e
 	if err := syncCollectionFile(tmpName); err != nil {
 		return err
 	}
-	return fsatomic.Replace(tmpName, usearchFieldPath(u.root, field))
+	return publish(tmpName, path)
 }
 
 func usearchManifestPath(root string) string {
@@ -599,6 +711,10 @@ func usearchManifestPath(root string) string {
 }
 
 func usearchFieldPath(root, field string) string {
+	return filepath.Join(root, usearchFieldFilePrefix+escapeUsearchField(field)+usearchFieldFileSuffix)
+}
+
+func escapeUsearchField(field string) string {
 	var name strings.Builder
 	const hex = "0123456789abcdef"
 	for i := 0; i < len(field); i++ {
@@ -611,7 +727,7 @@ func usearchFieldPath(root, field string) string {
 			name.WriteByte(hex[c&15])
 		}
 	}
-	return filepath.Join(root, "field-"+name.String()+".usearch")
+	return name.String()
 }
 
 func readUsearchManifest(root string) (usearchManifest, error) {
@@ -632,6 +748,24 @@ func readUsearchManifest(root string) (usearchManifest, error) {
 	return manifest, nil
 }
 
+func readUsearchGeneration(root string) (uint64, error) {
+	data, err := os.ReadFile(usearchManifestPath(root))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var head struct {
+		Generation uint64 `json:"generation"`
+	}
+	err = json.Unmarshal(data, &head)
+	return head.Generation, err
+}
+
 func writeUsearchManifest(root string, manifest usearchManifest) error {
+	if manifest.Generation != 0 {
+		return writeUsearchCheckpointManifest(root, manifest)
+	}
 	return replaceCollectionJSON(usearchManifestPath(root), manifest)
 }

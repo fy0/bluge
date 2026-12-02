@@ -9,18 +9,33 @@
 package bluge
 
 import (
+	"cmp"
+	"encoding/json"
+	"math"
 	"os"
 	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
 
 type fakeUSearchHandle struct {
 	dimensions int
+	metric     uint32
 	vectors    map[uint64][]float32
 }
 
+type fakeUSearchDiskIndex struct {
+	Dimensions int
+	Metric     uint32
+	Vectors    map[uint64][]float32
+}
+
 type fakeUSearchAPI struct {
+	mu                sync.Mutex
+	calls             atomic.Int64
 	addBatchKeys      [][]uint64
 	removeBatchKeys   [][]uint64
 	reserveCapacity   []int
@@ -28,25 +43,44 @@ type fakeUSearchAPI struct {
 	saveCalls         int
 	singleAddCalls    int
 	singleRemoveCalls int
+	saveErr           int
+	addErr            bool
+	compactErr        bool
 }
 
-func (f *fakeUSearchAPI) create(dimensions uintptr, _ uint32, _, _, _ uintptr) unsafe.Pointer {
+func (f *fakeUSearchAPI) create(dimensions uintptr, metric uint32, _, _, _ uintptr) unsafe.Pointer {
+	f.calls.Add(1)
 	handle := &fakeUSearchHandle{
 		dimensions: int(dimensions),
+		metric:     metric,
 		vectors:    make(map[uint64][]float32),
 	}
 	return unsafe.Pointer(handle)
 }
 
-func (f *fakeUSearchAPI) open(string) unsafe.Pointer       { return nil }
+func (f *fakeUSearchAPI) open(path string) unsafe.Pointer {
+	f.calls.Add(1)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var saved fakeUSearchDiskIndex
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil
+	}
+	return unsafe.Pointer(&fakeUSearchHandle{dimensions: saved.Dimensions, metric: saved.Metric, vectors: saved.Vectors})
+}
+
 func (f *fakeUSearchAPI) openBuffer([]byte) unsafe.Pointer { return nil }
-func (f *fakeUSearchAPI) destroy(unsafe.Pointer)           {}
+func (f *fakeUSearchAPI) destroy(unsafe.Pointer)           { f.calls.Add(1) }
 
 func (f *fakeUSearchAPI) dimensions(handle unsafe.Pointer) int {
+	f.calls.Add(1)
 	return (*fakeUSearchHandle)(handle).dimensions
 }
 
 func (f *fakeUSearchAPI) size(handle unsafe.Pointer) int {
+	f.calls.Add(1)
 	return len((*fakeUSearchHandle)(handle).vectors)
 }
 
@@ -56,18 +90,30 @@ func (f *fakeUSearchAPI) saveBuffer(unsafe.Pointer, []byte) int32 {
 }
 
 func (f *fakeUSearchAPI) reserve(_ unsafe.Pointer, capacity int) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reserveCapacity = append(f.reserveCapacity, capacity)
 	return 0
 }
 
 func (f *fakeUSearchAPI) add(unsafe.Pointer, uint64, []float32) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.singleAddCalls++
 	return -1
 }
 
 func (f *fakeUSearchAPI) addBatch(handle unsafe.Pointer, keys []uint64,
 	vectors []float32, dimensions int) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.addBatchKeys = append(f.addBatchKeys, append([]uint64(nil), keys...))
+	if f.addErr {
+		return -1
+	}
 	native := (*fakeUSearchHandle)(handle)
 	for i, key := range keys {
 		start := i * dimensions
@@ -77,6 +123,7 @@ func (f *fakeUSearchAPI) addBatch(handle unsafe.Pointer, keys []uint64,
 }
 
 func (f *fakeUSearchAPI) get(handle unsafe.Pointer, key uint64, vector []float32) int32 {
+	f.calls.Add(1)
 	values, ok := (*fakeUSearchHandle)(handle).vectors[key]
 	if !ok || len(values) != len(vector) {
 		return -1
@@ -86,11 +133,17 @@ func (f *fakeUSearchAPI) get(handle unsafe.Pointer, key uint64, vector []float32
 }
 
 func (f *fakeUSearchAPI) remove(unsafe.Pointer, uint64) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.singleRemoveCalls++
 	return -1
 }
 
 func (f *fakeUSearchAPI) removeBatch(handle unsafe.Pointer, keys []uint64) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removeBatchKeys = append(f.removeBatchKeys, append([]uint64(nil), keys...))
 	native := (*fakeUSearchHandle)(handle)
 	for _, key := range keys {
@@ -100,26 +153,83 @@ func (f *fakeUSearchAPI) removeBatch(handle unsafe.Pointer, keys []uint64) int32
 }
 
 func (f *fakeUSearchAPI) compact(unsafe.Pointer) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.compactCalls++
-	return 0
-}
-
-func (f *fakeUSearchAPI) save(_ unsafe.Pointer, path string) int32 {
-	f.saveCalls++
-	if err := os.WriteFile(path, []byte("fake-usearch"), 0o600); err != nil {
+	if f.compactErr {
 		return -1
 	}
 	return 0
 }
 
-func (f *fakeUSearchAPI) search(unsafe.Pointer, []float32, int, []uint64,
-	[]float32) (int32, int) {
-	return 0, 0
+func (f *fakeUSearchAPI) save(handle unsafe.Pointer, path string) int32 {
+	f.calls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saveCalls++
+	native := (*fakeUSearchHandle)(handle)
+	data, err := json.Marshal(fakeUSearchDiskIndex{Dimensions: native.dimensions, Metric: native.metric, Vectors: native.vectors})
+	if err != nil || f.saveErr == f.saveCalls {
+		return -1
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return -1
+	}
+	return 0
 }
 
-func (f *fakeUSearchAPI) searchFiltered(unsafe.Pointer, []float32, int,
-	[]uint64, []uint64, []float32) (int32, int) {
-	return 0, 0
+func (f *fakeUSearchAPI) search(handle unsafe.Pointer, query []float32, count int, keys []uint64,
+	distances []float32) (int32, int) {
+	return f.searchFiltered(handle, query, count, nil, keys, distances)
+}
+
+func (f *fakeUSearchAPI) searchFiltered(handle unsafe.Pointer, query []float32, count int,
+	allowed, keys []uint64, distances []float32) (int32, int) {
+	f.calls.Add(1)
+	native := (*fakeUSearchHandle)(handle)
+	type match struct {
+		key      uint64
+		distance float32
+	}
+	var results []match
+	for key, vector := range native.vectors {
+		if _, ok := slices.BinarySearch(allowed, key); allowed != nil && !ok {
+			continue
+		}
+		results = append(results, match{key: key, distance: fakeUSearchDistance(native.metric, query, vector)})
+	}
+	slices.SortFunc(results, func(left, right match) int {
+		if order := cmp.Compare(left.distance, right.distance); order != 0 {
+			return order
+		}
+		return cmp.Compare(left.key, right.key)
+	})
+	count = min(count, len(results))
+	for idx, item := range results[:count] {
+		keys[idx], distances[idx] = item.key, item.distance
+	}
+	return 0, count
+}
+
+func fakeUSearchDistance(metric uint32, query, vector []float32) float32 {
+	var dot, normQuery, normVector, squared float64
+	for idx, value := range query {
+		left, right := float64(value), float64(vector[idx])
+		delta := left - right
+		dot += left * right
+		normQuery += left * left
+		normVector += right * right
+		squared += delta * delta
+	}
+	switch metric {
+	case usearchMetric(VectorCosine):
+		return float32(1 - dot/math.Sqrt(normQuery*normVector))
+	case usearchMetric(VectorDot):
+		return float32(1 - dot)
+	default:
+		return float32(squared)
+	}
 }
 
 func (f *fakeUSearchAPI) errorMessage(unsafe.Pointer) string { return "fake native failure" }

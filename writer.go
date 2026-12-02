@@ -58,18 +58,30 @@ func OpenWriter(config Config) (*Writer, error) {
 	}
 
 	var err error
-	rv.vector, err = openVectorCoordinator(config)
-	if err != nil {
-		return nil, err
+	_, sidecar := config.VectorBackend.(readOnlyVectorBackend)
+	if !sidecar {
+		rv.vector, err = openVectorCoordinator(config)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rv.chill, err = index.OpenWriter(config.indexConfigForWriting())
 	if err != nil {
-		_ = rv.vector.close()
+		if rv.vector != nil {
+			_ = rv.vector.close()
+		}
 		return nil, fmt.Errorf("error opening index: %w", err)
 	}
+	if sidecar {
+		rv.vector, err = openVectorCoordinator(config)
+		if err != nil {
+			_ = rv.chill.Close()
+			return nil, err
+		}
+	}
 	if err := rv.vector.initialize(rv.chill); err != nil {
-		_ = rv.chill.Close()
 		_ = rv.vector.close()
+		_ = rv.chill.Close()
 		return nil, err
 	}
 	return rv, nil
@@ -190,10 +202,18 @@ func (w *Writer) DeletionBacklog() index.DeletionBacklog {
 	return w.chill.DeletionBacklog()
 }
 
+// CheckpointVectors persists vector changes for backends that support checkpoints.
+func (w *Writer) CheckpointVectors() error {
+	return w.vector.checkpoint()
+}
+
 func (w *Writer) Close() error {
 	// The index's close signal is sent only after active mutations have drained.
 	// Wake admission waiters immediately, then reuse that existing drain lifecycle.
 	w.closeOnce.Do(func() { close(w.closeCh) })
+	if _, sidecar := w.config.VectorBackend.(readOnlyVectorBackend); sidecar {
+		return errors.Join(w.vector.close(), w.chill.Close())
+	}
 	return errors.Join(w.chill.Close(), w.vector.close())
 }
 

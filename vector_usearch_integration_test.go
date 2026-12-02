@@ -113,20 +113,52 @@ func TestUSearchVectorBackend(t *testing.T) {
 	if err := writer.Delete(Identifier("blue")); err != nil {
 		t.Fatal(err)
 	}
+	if err := writer.Update(Identifier("red"), NewDocument("red").
+		AddField(NewVectorField("embedding", []float32{0, 1}))); err != nil {
+		t.Fatal(err)
+	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	reader, err = OpenReader(config)
+	logPath := usearchDeltaPath(backend.path, 0)
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatal(err)
+	}
+	checkReader := func() float64 {
+		t.Helper()
+		reader, err := OpenReader(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits, err := reader.VectorSearch(context.Background(), "embedding", []float32{0, 1}, 2, nil)
+		if err := errors.Join(err, reader.Close()); err != nil {
+			t.Fatal(err)
+		}
+		assertVectorIDs(t, hits, "red")
+		if hits[0].Score < 0.99 {
+			t.Fatalf("unexpected replayed cosine score: %v", hits)
+		}
+		return hits[0].Score
+	}
+	beforeScore := checkReader()
+	writer, err = OpenWriter(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
-	hits, err = reader.VectorSearch(context.Background(), "embedding", []float32{0, 1}, 2, nil)
-	if err != nil {
+	if err := errors.Join(writer.CheckpointVectors(), writer.Close()); err != nil {
 		t.Fatal(err)
 	}
-	assertVectorIDs(t, hits, "red")
+	manifest, err := readUsearchManifest(backend.path)
+	if err != nil || manifest.Generation != 1 || manifest.DeltaSeq != 4 {
+		t.Fatalf("unexpected checkpoint manifest: %+v, error: %v", manifest, err)
+	}
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old native delta log remains: %v", err)
+	}
+	if got := checkReader(); got != beforeScore {
+		t.Fatalf("cosine score changed across checkpoint: %g -> %g", beforeScore, got)
+	}
 }
 
 func TestEmbeddedUSearchVectorBackend(t *testing.T) {
