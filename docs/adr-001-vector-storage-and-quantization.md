@@ -1,9 +1,9 @@
 # ADR-001: 向量存储架构（Embedded vs Collection v5）与量化选型决策
 
-- **状态**：Accepted
+- **状态**：Accepted（含 Batch 1–3 优化落地实测更新）
 - **日期**：2026-12-03
-- **基线提交**：`aa16428`（包含 Collection v5 重构 `871c475`..`bdd7362` 及 Embedded 过滤反转优化 `aa16428`）
-- **适用范围**：`EmbeddedUSearchVectorBackend`、`Collection` v5（`usearch` / `flat`）、`usearch-ffi`（USearch 2.26.6 / NumKong 7.8.7）及下游 RAG/代码检索引擎
+- **基线提交**：`d0b0254`（涵盖 Collection v5 `871c475`..`bdd7362`、过滤反转 `aa16428`、Batch 1 `5eef8b3`、Batch 2 `b0ec3ae`、Batch 3 `d0b0254`）
+- **适用范围**：`EmbeddedUSearchVectorBackend`、`Collection` v5（`usearch` / `flat` / 两阶段 `rescore`）、`usearch-ffi`（USearch 2.26.6 / NumKong 7.8.7）、`BooleanQuery.AddFilter` / `TermsQuery` / `HybridSearch` 及下游 RAG/代码检索引擎
 
 ---
 
@@ -163,41 +163,30 @@ Bluge 内核**不写死**量化档位，所有参数均已通过公开 API 开�
 
 ---
 
-## 4. 量化档位选型指导（给用户与下游集成方）
+## 4. 量化档位选型指导（给用户与下游集成方，已纳入 Batch 1–3 实测）
 
-| 场景 / 维度 | 推荐量化 | 建议 `M` / 分块 | 预期体积（相对裸 F32） | 预期纯向量 R@10 | 备注 |
+| 场景 / 维度 | 推荐形态与量化 | 建议 `M` / 分块 | 预期体积（相对裸 F32） | 预期纯向量 R@10 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **通用默认（512d–1536d+，如 bge-m3 / qwen3 / OpenAI）** | **`bf16` 或 `f16`** | `M=16`；>50k 向量建议 Collection `SegmentMaxVectors=20000` | `~54%` | `99.3%–99.7%` | **首选甜点**：体积减半、查询比 F32 快 ~1.8×、几乎零精度损失 |
-| **低维向量（`<= 256d`，如 model2vec / 静态词表模型）— 精度优先** | **`bf16` / `f16`** | `M=16` | `~65%` | `~98.5%` | 与 F32 召回几乎一致 |
-| **低维向量（`<= 256d`）— 体积优先 / 混合检索（BM25+Vec）** | **`i8`** | `M=16`（极致瘦身可用 `M=8`） | `33%–40%` | `94.1%–95.0%` | 混合检索下 BM25 补位，端到端 NDCG 几乎无感，磁盘再省 ~40% |
-| **高维向量（`>= 512d`）使用 `i8`** | **当前不推荐** | — | `~29%` | **68.6% (@1024d)** | 受上游 `cast_to_i8_gt` $L_2$ 缩放限制（见 5.1 节），待 $L_\infty$ 绕过优化落地后再开放推荐 |
-| **绝对精确基线 / 小语料（`< 20k`） / 零 native 依赖** | `flat` (`f32`) | `WithFlatThreshold(math.MaxInt)` 或 `Collection flat` | `100%–112%` | `100.0%` | 纯 Go、构建极快、1% 稀疏过滤延迟 `< 1 ms` |
-| **1-bit 二值量化（`b1`）** | 仅限**两阶段粗排 + 原向量精排** | — | `5%–18%`（不含精排源） | 直出仅 `13%–54%`；Top-200 重排后 `91%–97%` | 不可单独直出作为最终排序 |
+| **高维精度优先（512d–1536d+）** | `usearch` + **`bf16` / `f16`** | `M=16`；>50k 建议 `SegmentMaxVectors=20000` | `~54%` | `99.2%–99.7%` | 几乎无损、体积减半、查询比 F32 快 ~1.8× |
+| **高维/低维均衡首选（`VectorCosine` 1/4 体积）** | `usearch` + **`i8`（已内置 $L_\infty$ 绕过）** | `M=16`（低维极限瘦身可用 `M=8`） | `27%–40%` | `99.3% (@256d)` / `95.0% (@1024d)` | **新甜点**：在当前 AVX2 CPU 上速度、体积、召回全面碾压 `e5m2`（FP8） |
+| **纯 Go 零 native 依赖 / 极速构建** | `flat` + **`sq8`**（`Embedded` 或 `Collection`） | `Collection` >20k 建议 `SegmentMaxVectors=20000` 并行扫描 | **`25%–31%`** | `99.5% (@256d)` / `96.1% (@1024d)` | **零 DLL 最佳档**：75k×1024d 仅 `3.8 s` 构建、`82 MB` 向量、`19 ms` 全量扫描、`<0.5 ms` 1% 过滤 |
+| **极低热内存图 / 重度 1% 稀疏过滤** | `Collection usearch` **`b1` + `RescoreQuantization: sq8`（或 `f32`）** | `M=16`，`SegmentMaxVectors=20000`，默认 oversample=10 (≥200) | 图仅 `~8%` + 冷 mmap `.rescore` (`25%`) | `98.6% (@256d)` / `96.1%–100% (@1024d)` | 75k×1024d 1% 稀疏过滤仅 **`6.23 ms`**（比 `I8`/`BF16` 快 **2.2×+**），且压缩重建自动从 `.rescore` 保真 |
+| **FP8（`e5m2`）** | `usearch` + `e5m2`（opt-in） | `M=16` | `30%–46%` | `94.1% (@256d)` / `74.7% (@1024d)` | 当前 AVX2 下全面劣于 `i8` ($L_\infty$)，主要留作未来 AVX10.2 / ARMv9.5 FP8 硬件对照 |
+| **绝对精确基线（100% Recall）** | `flat` (`f32`) | `WithFlatThreshold(math.MaxInt)` 或 `Collection flat` | `100%–112%` | `100.0%` | 精确真值基准 |
+| **纯 `b1`（无 Rescore）** | 仅作粗排 / 极小预览 | — | `8%–24%` | `12%–55%` | 不可单独直出作最终排序 |
 
 ---
 
 ## 5. 上游限制、CPU FP8 指令与根因分析
 
-### 5.1 USearch `I8` 高维召回塌陷：上游自动转换的设计限制（非内存错误）
+### 5.1 USearch `I8` 高维召回塌陷：根因与 Bluge 侧 $L_\infty$ 绕过修复（已合入 `5eef8b3`）
 
-在 `usearch 2.26.6` 的 `include/usearch/index_plugins.hpp`（`cast_to_i8_gt`，1963–1986 行）中，当调用方传入 `f32` 向量写入 `i8` 索引时，USearch 执行如下转换：
+在 `usearch 2.26.6` 的 `include/usearch/index_plugins.hpp`（`cast_to_i8_gt`，1963–1986 行）中，当调用方传入 `f32` 向量写入 `i8` 索引时，USearch 使用 $L_2$ 范数而非 $L_\infty$ 范数缩放（上游注释 1970–1972 行明确警告 *"recommended to avoid automatic casting from floats to integers"*）。对 $D=1024$ 单位向量，各分量 $\pm 1/\sqrt{1024}$ 乘 `127` 后被压缩到 `[-4, +4]`，丢失约 5 bit 有效位，导致原始 1024d 纯向量 R@10 塌陷至 `68.6%`。
 
-```cpp
-// 计算 L2 范数而非 L_inf 范数
-magnitude = std::sqrt(sum(x[i] * x[i]));
-typed_output[i] = static_cast<int8_t>(clamp(x[i] * 127.0 / magnitude, -127.0, 127.0));
-```
-
-上游源码在 1970–1972 行明确注释提醒：*"it's recommended to avoid automatic casting from floats to integers"*。
-
-**数学根因**：对于 $D$ 维 L2 单位向量，各分量典型幅值为 $\pm 1/\sqrt{D}$：
-- $D = 256$ 时：$127 / \sqrt{256} \approx 7.9$，大部分坐标落入 `[-16, +16]`，尚剩约 4–5 bit 有效动态范围（R@10 约 `94.8%`）。
-- $D = 1024$ 时：$127 / \sqrt{1024} \approx 3.97$，绝大部分坐标被截断压缩到 `[-4, +4]`，直接丢弃约 5 bit 有效位，导致纯向量 R@10 塌陷至 `68.6%`。
-- 更关键的是：即便调用方在外部把 `f32` 预放大，通过 `add(&[f32])` 传入仍会被 `cast_to_i8_gt` 重新除以 $L_2$ 范数抵消。
-
-**Bluge 侧可行修复路径（零磁盘格式变化，仅限 `VectorCosine`）**：
-- `metric_cos_i8_t`（底层 `nk_angular_i8`）对正数缩放严格不变（$\cos(\alpha a, \beta b) = \cos(a, b)$），且采用 `int32` 累加（`127^2 × dim` 在 `dim <= 130,000` 内无溢出风险）。
-- 若 `usearch-ffi` 对 `MetricKind::Cos + ScalarKind::I8` 改为自行执行 **$L_\infty$ 量化**（`round(x[i] * 127.0 / max_j |x[j]|)`），并直接调用 USearch 的 `index.add(key, &[i8])` / `index.search(&[i8], k)` 绕过 `cast_to_i8_gt`，可在**不增加任何 scale 存储字节**的前提下，使 1024d `I8` 充分利用 `[-127, +127]` 全动态范围（预期纯向量 R@10 可恢复至 `~99%`，参考 3.3 B 节 `Flat SQ8` 的 `99.43%`）。注：该技巧不适用于 `VectorL2`（非缩放不变）和未归一化 `VectorDot`。
+**已落地修复（`usearch-ffi/src/lib.rs`，提交 `5eef8b3`，保持 `ABI_VERSION = 5`、零磁盘格式变更）**：
+- `metric_cos_i8_t`（底层 `nk_angular_i8`）对正数缩放严格不变且用 `int32` 累加（`dim <= 130,000` 不溢出）。
+- 对 `MetricKind::Cos + ScalarKind::I8`，`usearch-ffi` 在 `add` / `add_batch` / `search` / `filtered_search` 中改用 **$L_\infty$ 量化**（`round(x[i] * 127.0 / max_j |x[j]|)`，批量写入复用缓冲）并直调 USearch 的 `add/search(&[i8])` 绕过 `cast_to_i8_gt`；`get` 返回 `i8 / 127.0f` 保持最大绝对值为 `1.0`，多次 merge/compaction 零精度漂移。
+- 实测效果：256d 真实代码向量 R@10 从 `94.97%` 提升至 **`99.31%`**（+4.34pp）；1024d 聚类向量 R@10 从 `68.60%` 提升至 **`95.00%`**（+26.4pp，逼近精确 `SQ8` 理论上限 `96.10%`）。注：该优化仅作用于 `VectorCosine`，`VectorL2` 与 `VectorDot` 保持原有行为。
 
 ### 5.2 CPU 原生 FP8 指令现状与 `E4M3` / `E5M2` 实测反差
 
@@ -206,10 +195,8 @@ typed_output[i] = static_cast<int8_t>(clamp(x[i] * 127.0 / magnitude, -127.0, 12
 - **ARMv9.5+ NEON FP8（`FEAT_FP8` / `FEAT_FP8DOT4`）**：`numkong/spatial/neonfp8.h:80-82` 使用 `vdotq_f32_mf8_fpm` 四路硬件 FP8 乘加。
 
 但在**当前主流 x86（Haswell / AVX2 + F16C，无 AVX-512）**上，两种 FP8 格式表现截然不同：
-- **`E5M2`**（`dispatch_e5m2.c:225-230`）：与 IEEE `F16` 共享 5-bit 指数（bias=15），NumKong 通过单条移位 `byte << 8` 零成本转成 `F16` 再走硬件 `vcvtph2ps`（F16C），因此在 Haswell 上具备完整 `nk_angular_e5m2_haswell` 路径（`0.059 ms`）；缺点是仅 2-bit 尾数，1024d 纯向量 R@10 降至 `83.7%`。
-- **`E4M3`**（`dispatch_e4m3.c:210-228` vs `265-270`）：Haswell 分支仅实现了 `nk_dot_e4m3_haswell`，**缺失 `nk_angular_e4m3_haswell` 与 `nk_euclidean_e4m3_haswell`**（AVX-512 `skylake`/`icelake` 才有）。因此在 AVX2-only CPU 上使用 `Cosine` 会静默退化到 `nk_angular_e4m3_serial` 纯标量解码，导致查询慢 **22×**（`1.318 ms`）、构图慢 **23×**（`50.35 s`）。
-
-综上，**当前版本不将 `E4M3` / `E5M2` 暴露为 Bluge 公开量化档位**；待上游完善 AVX2 `angular_e4m3` 或完成 $L_\infty$ `I8` 绕过后再评估。
+- **`E5M2`**（`dispatch_e5m2.c:225-230`）：与 IEEE `F16` 共享 5-bit 指数（bias=15），NumKong 通过 `byte << 8` + `vcvtph2ps` 提供 Haswell `nk_angular_e5m2_haswell` 快路径，已在 `5eef8b3` 开放为可选档位；但仅 2-bit 尾数导致实测全面劣于 $L_\infty$ `I8`（256d `94.1%` vs `99.3%`，1024d `74.7%` vs `95.0%`）。
+- **`E4M3`**（`dispatch_e4m3.c:210-228` vs `265-270`）：Haswell 分支仅实现了 `nk_dot_e4m3_haswell`，**缺失 `nk_angular_e4m3_haswell` 与 `nk_euclidean_e4m3_haswell`**（AVX-512 `skylake`/`icelake` 才有），在 AVX2-only CPU 上 `Cosine` 会静默退化到 `nk_angular_e4m3_serial` 纯标量解码（查询慢 **22×**、构图慢 **23×**），因此**不暴露 `E4M3`**。
 
 ---
 
@@ -224,16 +211,68 @@ typed_output[i] = static_cast<int8_t>(clamp(x[i] * 127.0 / magnitude, -127.0, 12
 
 ---
 
-## 7. 后续演进计划（已启动分批实施）
+## 7. Batch 1–3 优化落地与绑核实测验收（P-core `0x0FFF`，i5-13600KF）
 
-1. **Batch 1 — `usearch-ffi` 与 Go 扩展量化**：
-   - `Cosine + I8` $L_\infty$ 直写绕过 `cast_to_i8_gt`（零磁盘格式变化，修复 1024d 召回塌陷）；
-   - 开放 `E5M2`（FP8，AVX2+F16C 快路径）与 `B1`（1-bit Hamming 二值量化）。
-2. **Batch 2 — 纯 Go `Flat SQ8` 与 `Collection` 两阶段 Rescore**：
-   - `Collection Flat`（`BCFL` header 保留位编码）与 `Embedded Flat` 增加 `SQ8`（per-vector `float32 scale + int8`，~25% 体积、零图开销）；
-   - `Collection v5` 增加可选 `RescoreQuantization`（`sq8` / `f32`），支持 `B1`（或其他低位量化）粗排 + mmap 高精度两阶段精排。
-3. **Batch 3 — 过滤快路径与 `HybridSearch` 并发**：
-   - `AllMatches.SetScore("none")` 与 `vectorFilterDocumentNumbers` 启用无打分模式，释放既有 `disjunction:unadorned` / `conjunction:unadorned` Roaring 位图并交优化；
-   - 新增 `BooleanQuery.AddFilter(...)` 非打分过滤子句与 `NewTermsQuery(field, terms...)` 高基数成员过滤；
-   - `HybridSearch` 文本与向量两路并发执行，且过滤条件走 `AddFilter` 不污染 BM25 文本分。
-4. **下游配置暴露**：在 `bce-go-rag`（`RAG_VECTOR_QUANTIZATION`）和 `bluegrep` 中正式开放量化配置项，并引用本 ADR 第 4 节作为选型指南。
+全部三个批次均已实现并通过 `cargo test`、`CGO_ENABLED=0 go test -count=1 ./...`、`-race` 与 `golangci-lint`（0 issues）：
+- **Batch 1 (`5eef8b3`)**：`usearch-ffi` `Cosine + I8` $L_\infty$ 绕过、`E5M2`（FP8）、`B1`（1-bit Hamming，MSB-first）。
+- **Batch 2 (`b0ec3ae`)**：纯 Go `Flat SQ8`（`Collection BCFL` 编码位 + `Embedded usearch-flat-sq8` 零解码直算）与 `Collection v5` 两阶段 Rescore（`RescoreQuantization` / `RescoreOversample` + `.rescore` CRC 校验与 GC）。
+- **Batch 3 (`d0b0254`)**：`AllMatches.SetScore("none")`、`BooleanQuery.AddFilter`、`NewTermsQuery` 与 `HybridSearch` 文本/向量两路并发。
+
+### 7.1 256d 真实代码向量矩阵（`21,807 × 256d`，159 条真实 Semble 查询，Bluge Go API，纯向量 Recall）
+
+| 变体 | 总磁盘 | 向量区 | B/vec | 相对裸 F32 | 构建 | 查询 P50 | 纯向量 R@10 | 纯向量 R@50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Emb-Flat F32` | 27.57 MiB | 21.34 MiB | 1,026 | 100.2% | 540 ms | 2.468 ms | 100.00% | 100.00% |
+| **`Emb-Flat SQ8` (纯 Go)** | **11.68 MiB** | **5.45 MiB** | **262** | **25.6%** | **500 ms** | **1.609 ms** | **99.50%** | **99.47%** |
+| `Emb-USearch BF16 M16` | 20.02 MiB | 13.79 MiB | 663 | 64.7% | 2,144 ms | 0.275 ms | 99.62% | 98.96% |
+| **`Emb-USearch I8 M16` ($L_\infty$)** | **14.70 MiB** | **8.46 MiB** | **407** | **39.7%** | 1,904 ms | **0.237 ms** | **99.31%** | **98.57%** |
+| `Emb-USearch I8 M8` ($L_\infty$) | 13.37 MiB | 7.14 MiB | 343 | 33.5% | 1,706 ms | 0.239 ms | **99.06%** | **97.99%** |
+| `Emb-USearch E5M2 M16` (FP8) | 14.70 MiB | 8.46 MiB | 407 | 39.7% | 2,291 ms | 0.277 ms | 95.47% | 96.10% |
+| `Emb-USearch B1 M16` (1-bit) | 10.04 MiB | 3.80 MiB | 183 | 17.9% | 1,500 ms | 0.242 ms | 54.28% | 57.16% |
+| `Col-v5 Flat SQ8` (纯 Go) | 13.68 MiB | 6.74 MiB | 324 | 31.6% | 997 ms | 4.197 ms | **99.50%** | **99.47%** |
+| `Col-v5 Single I8 M16` ($L_\infty$) | 16.70 MiB | 9.75 MiB | 469 | 45.8% | 2,649 ms | **0.065 ms** | **98.36%** | **97.12%** |
+| `Col-v5 Single E5M2 M16` (FP8) | 16.70 MiB | 9.75 MiB | 469 | 45.8% | 3,361 ms | 0.085 ms | 94.09% | 94.60% |
+| `Col-v5 Single B1 M16` (raw) | 12.04 MiB | 5.09 MiB | 245 | 23.9% | 2,277 ms | 0.117 ms | 54.65% | 57.72% |
+| **`Col-v5 Single B1+SQ8 Rescore`** | 17.44 MiB | 10.49 MiB (含 5.41M rescore) | 505 | 49.3% | 3,857 ms | 0.432 ms | **98.62%** | 94.58% |
+| `Col-v5 Single B1+F32 Rescore` | 33.33 MiB | 26.38 MiB (含 21.30M rescore) | 1,269 | 123.9% | 3,836 ms | 0.612 ms | **98.99%** | 94.64% |
+
+### 7.2 1024d 高维聚类单位向量矩阵（`20,000 × 1024d`，100 条查询，Bluge Go API，纯向量 Recall）
+
+| 变体 | 总磁盘 | 向量区 | B/vec | 相对裸 F32 | 构建 | 查询 P50 | 纯向量 R@10 | 纯向量 R@50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Col-v5 Flat F32` | 80.49 MiB | 79.31 MiB | 4,158 | 101.5% | 896 ms | 35.120 ms | 100.00% | 100.00% |
+| **`Emb-Flat SQ8` (纯 Go)** | **20.22 MiB** | **18.22 MiB** | **955** | **23.3%** | **319 ms** | 4.814 ms | **96.10%** | **97.98%** |
+| `Col-v5 Flat SQ8` (纯 Go) | 21.98 MiB | 20.79 MiB | 1,090 | 26.6% | 828 ms | 15.524 ms | **96.10%** | **97.98%** |
+| `Col-v5 Single BF16 M16` | 44.27 MiB | 43.08 MiB | 2,259 | 55.1% | 5,524 ms | 0.215 ms | **99.20%** | **99.40%** |
+| **`Col-v5 Single I8 M16` ($L_\infty$)** | **24.74 MiB** | **23.55 MiB** | **1,235** | **30.1%** | 3,441 ms | **0.136 ms** | **94.90%** | **97.16%** |
+| `Col-v5 Multi4 I8 M16` ($L_\infty$) | 24.74 MiB | 23.55 MiB | 1,235 | 30.1% | 3,174 ms | 0.186 ms | **95.00%** | **97.32%** |
+| `Col-v5 Single E5M2 M16` (FP8) | 24.74 MiB | 23.55 MiB | 1,235 | 30.1% | 5,504 ms | 0.167 ms | 74.70% | 85.04% |
+| `Col-v5 Single B1 M16` (raw) | **7.65 MiB** | **6.46 MiB** | **339** | **8.3%** | 1,946 ms | 0.109 ms | 12.00% | 29.74% |
+| **`Col-v5 Single B1+SQ8 Rescore`** | 27.25 MiB | 26.07 MiB (图 6.46M + 19.61M) | 1,367 | 33.4% | 4,415 ms | 0.894 ms | **96.10%** | **97.98%** |
+| `Col-v5 Multi4 B1+SQ8 Rescore` | 27.26 MiB | 26.07 MiB (图 6.46M + 19.61M) | 1,367 | 33.4% | **2,031 ms** | 0.980 ms | **96.10%** | **97.98%** |
+| `Col-v5 Single B1+F32 Rescore` | 85.77 MiB | 84.58 MiB (图 6.46M + 78.13M) | 4,435 | 108.3% | 4,478 ms | 1.495 ms | **100.00%** | **100.00%** |
+
+### 7.3 `pb2k` 大规模真实语料（`75,178 × 1024d`）实测
+
+#### A. `Collection v5` 新形态对比（精简文本 `31.4 MB`，`+Go Heap = +0.01 MiB`）
+
+| Collection 配置 | 总磁盘 | 向量区 | B/vec | 构建耗时 | Open | Unf P50 | 1% Prep | 25% Prep | 75% Prep |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Col-Flat F32`（旧基线） | 333.4 MB | 302.0 MB | 4,212 | 13.0 s | 2.07 ms | 125.59 ms | 1.03 ms | 35.66 ms | 97.40 ms |
+| `Col-Flat SQ8` (Single) | **113.4 MB** | **82.0 MB** | **1,144** | 11.2 s | 1.04 ms | 58.85 ms | **<0.5 ms** | 17.27 ms | 46.09 ms |
+| **`Col-Flat SQ8` (Multi4)** | **113.4 MB** | **82.0 MB** | **1,144** | **3.8 s** | 1.52 ms | **18.99 ms** | **<0.5 ms** | **5.89 ms** | **15.82 ms** |
+| **`Col-Multi4 I8` ($L_\infty$)** | 123.8 MB | 92.4 MB | 1,289 | 27.3 s | **1.06 ms** | **1.01 ms** | 13.52 ms | 2.12 ms | **0.61 ms** |
+| `Col-Multi4 E5M2` (FP8) | 123.8 MB | 92.4 MB | 1,289 | 46.2 s | 1.66 ms | 1.09 ms | 15.49 ms | 2.64 ms | 1.03 ms |
+| **`Col-Multi4 B1+SQ8 Rescore`** | 133.2 MB | 101.8 MB (图 ~20M) | 1,421 | **22.2 s** | 1.52 ms | **1.01 ms** | **6.23 ms** | **1.52 ms** | 1.08 ms |
+
+#### B. `bce-go-rag` 端到端回归（`pb2k` `75,178 × 1024d`，含 Batch 3 `AddFilter` + `NewTermsQuery` + 并发 `HybridSearch`）
+
+| 配置 | 活跃索引体积 | OFF c=1 P50 (branch) | ON c=1 P50 (branch / vec) | ON c=4 QPS | Subset-500 c=4 QPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `v0.7.0 Flat`（旧 sidecar） | 453.1 MB | 289.7 ms | 294.5 ms (`vec 137.2`) | 9.0 req/s | — |
+| `Emb-USearch BF16`（Batch 3 前） | 248.7 MB | 75.9 ms (`60.2`) | 52.8 ms (`28.5 / 7.0`) | 60.9 req/s | 123.7 req/s |
+| **`Emb-USearch BF16`（Batch 3 后）** | 248.7 MB | **44.8 ms (`27.2`)** | **41.3 ms (`14.3 / 7.8`)** | **67.3 req/s** | **158.9 req/s** |
+| **`Emb-USearch I8` ($L_\infty$ + Batch 3)** | 169.8 MB | **44.6 ms (`32.8`)** | **37.8 ms (`13.6 / 5.5`)** | **77.2 req/s** | **179.2 req/s** |
+| **`Emb-Flat SQ8`（纯 Go + Batch 3）** | **155.9 MiB** | 70.3 ms (`62.4`) | 87.2 ms (`27.6 / 42.4`) | 37.7 req/s | 149.3 req/s |
+
+> 注：以上 `Emb-Flat SQ8` 实占体积按 `cmd/indexaudit` 活跃快照（5 个 live segment，不含写关闭瞬间尚未 GC 的旧段）统计。下游配置项暴露（`RAG_VECTOR_QUANTIZATION` 等）作为后续应用侧收口项保留。
