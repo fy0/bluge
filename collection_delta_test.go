@@ -481,17 +481,34 @@ func TestCollectionDeltaConfigValidation(t *testing.T) {
 	c := deltaOpenWriter(t, cfg)
 	for _, spec := range []VectorSpaceSpec{
 		{ID: "bad-storage", Dims: 2, Storage: "other"},
-		{ID: "flat-quantized", Dims: 2, Storage: vectorBackendFlatName, Quantization: VectorQuantizationF32},
+		{ID: "flat-bf16", Dims: 2, Storage: vectorBackendFlatName, Quantization: VectorQuantizationBF16},
+		{ID: "flat-i8", Dims: 2, Storage: vectorBackendFlatName, Quantization: VectorQuantizationI8},
 		{ID: "bad-quantization", Dims: 2, Quantization: "other"},
+		{ID: "native-sq8", Dims: 2, Quantization: VectorQuantizationSQ8},
 		{ID: "b1-l2", Dims: 2, Similarity: VectorL2, Quantization: VectorQuantizationB1},
 		{ID: "b1-dot", Dims: 2, Similarity: VectorDot, Quantization: VectorQuantizationB1},
 		{ID: "negative-segment-size", Dims: 2, SegmentMaxVectors: -1},
 		{ID: "negative-flat-threshold", Dims: 2, FlatThreshold: -1},
 		{ID: "flat-threshold", Dims: 2, Storage: vectorBackendFlatName, FlatThreshold: 2},
+		{ID: "flat-rescore", Dims: 2, Storage: vectorBackendFlatName, RescoreQuantization: VectorQuantizationSQ8},
+		{ID: "bad-rescore", Dims: 2, RescoreQuantization: VectorQuantizationBF16},
+		{ID: "oversample-without-rescore", Dims: 2, RescoreOversample: 10},
+		{ID: "negative-oversample", Dims: 2, RescoreQuantization: VectorQuantizationSQ8, RescoreOversample: -1},
 	} {
 		if err := c.CreateVectorSpace(spec); err == nil {
 			t.Fatalf("accepted invalid space %+v", spec)
 		}
+	}
+	for _, quantization := range []VectorQuantization{"", VectorQuantizationF32, VectorQuantizationSQ8} {
+		flat := VectorSpaceSpec{ID: "flat-q" + string(quantization), Dims: 2, Storage: vectorBackendFlatName, Quantization: quantization}
+		deltaCheck(t, c.CreateVectorSpace(flat))
+		if c.spaces[flat.ID].Quantization != quantization {
+			t.Fatalf("flat space did not preserve quantization %q", quantization)
+		}
+	}
+	for _, quantization := range []VectorQuantization{VectorQuantizationF32, VectorQuantizationSQ8} {
+		rescore := VectorSpaceSpec{ID: "rescore-" + string(quantization), Dims: 2, RescoreQuantization: quantization, RescoreOversample: 20}
+		deltaCheck(t, c.CreateVectorSpace(rescore))
 	}
 	spec := VectorSpaceSpec{ID: "inherited", Dims: 2}
 	deltaCheck(t, c.CreateVectorSpace(spec))

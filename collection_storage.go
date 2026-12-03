@@ -682,6 +682,11 @@ func (b *collectionPartBuilder) publishPart(ref collectionPartRef, vec, meta str
 	if err := fsatomic.Publish(meta, collectionPartMetaPath(b.dir, ref.ID)); err != nil {
 		return err
 	}
+	if ref.RescoreSize > 0 {
+		if err := fsatomic.Publish(collectionPartRescorePath(b.staging, ref.ID), collectionPartRescorePath(b.dir, ref.ID)); err != nil {
+			return err
+		}
+	}
 	b.parts = append(b.parts, ref)
 	b.next++
 	return nil

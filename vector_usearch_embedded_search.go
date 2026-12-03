@@ -73,7 +73,7 @@ func (e *embeddedUSearchVectorIndex) segmentCandidates(s embeddedUSearchSegment,
 		}
 		allowedKeys = keys
 	}
-	if s.payload.Backend == embeddedFlatBackendName {
+	if s.payload.Backend == embeddedFlatBackendName || s.payload.Backend == embeddedFlatSQ8BackendName {
 		if len(query) != int(s.payload.Dimensions) {
 			return nil, ErrVectorInvalidDimension
 		}

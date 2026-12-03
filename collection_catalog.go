@@ -24,10 +24,17 @@ func newCollectionSpace(config CollectionConfig, corpus string, spec VectorSpace
 	return space
 }
 
+func (space collectionSpace) flatQuantization() VectorQuantization {
+	if space.Storage == vectorBackendFlatName {
+		return space.Quantization
+	}
+	return ""
+}
+
 func (space collectionSpace) validateStorage() error {
 	switch space.Storage {
 	case vectorBackendFlatName:
-		if space.Quantization != "" {
+		if !validFlatQuantization(space.Quantization) {
 			return fmt.Errorf("flat vector storage does not support quantization %q", space.Quantization)
 		}
 		if space.Spec.FlatThreshold != 0 {
@@ -42,6 +49,16 @@ func (space collectionSpace) validateStorage() error {
 		}
 	default:
 		return fmt.Errorf("unsupported vector space storage %q", space.Storage)
+	}
+	if quantization := space.Spec.RescoreQuantization; quantization != "" {
+		if space.Storage != vectorBackendUSearchName {
+			return fmt.Errorf("rescore quantization requires usearch vector storage")
+		}
+		if !validFlatQuantization(quantization) {
+			return fmt.Errorf("unsupported rescore quantization %q", quantization)
+		}
+	} else if space.Spec.RescoreOversample != 0 {
+		return fmt.Errorf("rescore oversample requires rescore quantization")
 	}
 	if (space.Spec.Storage != "" && space.Spec.Storage != space.Storage) ||
 		(space.Spec.Quantization != "" && space.Spec.Quantization != space.Quantization) {
@@ -84,8 +101,7 @@ func validateCollectionGeneration(space collectionSpace, g collectionGenerationS
 	}
 	var previous uint64
 	for _, ref := range g.Parts {
-		if ref.ID <= previous || ref.ID >= space.NextPartID || ref.Count == 0 || ref.VecSize <= 0 || ref.MetaSize < collectionMetaHeader ||
-			(ref.Format != vectorBackendFlatName && (ref.Format != vectorBackendUSearchName || space.Storage == vectorBackendFlatName)) {
+		if !validCollectionPartRef(space, ref, previous) {
 			return fmt.Errorf("%w: invalid collection part reference %d", ErrCollectionCorrupt, ref.ID)
 		}
 		previous = ref.ID
@@ -95,4 +111,12 @@ func validateCollectionGeneration(space collectionSpace, g collectionGenerationS
 		refs[ref.ID] = ref
 	}
 	return nil
+}
+
+func validCollectionPartRef(space collectionSpace, ref collectionPartRef, previous uint64) bool {
+	rescore := ref.Format == vectorBackendUSearchName && space.Spec.RescoreQuantization != ""
+	validFormat := ref.Format == vectorBackendFlatName ||
+		(ref.Format == vectorBackendUSearchName && space.Storage != vectorBackendFlatName)
+	return ref.ID > previous && ref.ID < space.NextPartID && ref.Count > 0 && ref.VecSize > 0 &&
+		ref.MetaSize >= collectionMetaHeader && ref.RescoreSize >= 0 && (ref.RescoreSize > 0) == rescore && validFormat
 }

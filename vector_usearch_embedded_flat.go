@@ -11,18 +11,29 @@ import (
 )
 
 const embeddedFlatBackendName = "usearch-flat"
+const embeddedFlatSQ8BackendName = "usearch-flat-sq8"
 const embeddedFloat32Bytes = 4
 
-func embeddedFlatByteLen(count int, dimensions uint32) (int, error) {
+func (b *EmbeddedUSearchVectorBackend) flatBackendName() string {
+	if b.options.Quantization == VectorQuantizationSQ8 {
+		return embeddedFlatSQ8BackendName
+	}
+	return embeddedFlatBackendName
+}
+
+func embeddedFlatByteLen(count int, dimensions uint32, backend string) (int, error) {
 	stride := uint64(dimensions) * embeddedFloat32Bytes
-	if stride == 0 || uint64(count) > uint64(math.MaxInt)/stride {
+	if backend == embeddedFlatSQ8BackendName {
+		stride = 4 + uint64(dimensions)
+	}
+	if dimensions == 0 || uint64(count) > uint64(math.MaxInt)/stride {
 		return 0, fmt.Errorf("%w: embedded flat payload size", ErrVectorInvalidDimension)
 	}
 	return int(uint64(count) * stride), nil
 }
 
 func validateEmbeddedFlatPayload(payload segment.VectorPayload) error {
-	size, err := embeddedFlatByteLen(len(payload.DocIDs), payload.Dimensions)
+	size, err := embeddedFlatByteLen(len(payload.DocIDs), payload.Dimensions, payload.Backend)
 	if err != nil {
 		return err
 	}
@@ -39,7 +50,7 @@ func validateEmbeddedSimilarity(similarity string) error {
 	return nil
 }
 
-func buildEmbeddedFlatPayload(records []segment.VectorRecord) (segment.VectorPayload, error) {
+func buildEmbeddedFlatPayload(records []segment.VectorRecord, backend string) (segment.VectorPayload, error) {
 	dimensions := len(records[0].Values)
 	if dimensions == 0 || uint64(dimensions) > math.MaxUint32 {
 		return segment.VectorPayload{}, fmt.Errorf("%w: embedded flat payload dimensions %d", ErrVectorInvalidDimension, dimensions)
@@ -56,25 +67,37 @@ func buildEmbeddedFlatPayload(records []segment.VectorRecord) (segment.VectorPay
 			return segment.VectorPayload{}, fmt.Errorf("inconsistent embedded vector similarity for document %d", record.DocNum)
 		}
 	}
-	size, err := embeddedFlatByteLen(len(records), uint32(dimensions))
+	size, err := embeddedFlatByteLen(len(records), uint32(dimensions), backend)
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
 	payload := segment.VectorPayload{
-		Backend: embeddedFlatBackendName, Dimensions: uint32(dimensions), Similarity: similarity,
+		Backend: backend, Dimensions: uint32(dimensions), Similarity: similarity,
 		DocIDs: make([]uint32, len(records)), Data: make([]byte, size),
 	}
 	for pos, record := range records {
 		payload.DocIDs[pos] = record.DocNum
-		encodeEmbeddedFlatRow(embeddedFlatRow(payload, pos), record.Values)
+		encodeEmbeddedFlatPayloadRow(payload, pos, record.Values)
 	}
 	return payload, nil
 }
 
 func embeddedFlatRow(payload segment.VectorPayload, pos int) []byte {
 	stride := int(payload.Dimensions) * embeddedFloat32Bytes
+	if payload.Backend == embeddedFlatSQ8BackendName {
+		stride = flatSQ8RowStride(int(payload.Dimensions))
+	}
 	start := pos * stride
 	return payload.Data[start : start+stride]
+}
+
+func encodeEmbeddedFlatPayloadRow(payload segment.VectorPayload, pos int, vector []float32) {
+	row := embeddedFlatRow(payload, pos)
+	if payload.Backend == embeddedFlatSQ8BackendName {
+		encodeFlatSQ8Row(row, vector)
+	} else {
+		encodeEmbeddedFlatRow(row, vector)
+	}
 }
 
 func encodeEmbeddedFlatRow(data []byte, vector []float32) {
@@ -95,12 +118,23 @@ func (s embeddedUSearchSegment) searchFlat(query []float32, k int, allowedKeys [
 		return nil
 	}
 	top := embeddedFlatTopK{heap: make(embeddedFlatCandidateHeap, 0, min(k, len(s.payload.DocIDs)))}
-	buf := make([]float32, s.payload.Dimensions)
 	similarity := VectorSimilarity(s.payload.Similarity)
+	var rowScore func(int) float64
+	if s.payload.Backend == embeddedFlatSQ8BackendName {
+		queryNormSq := flatQueryNormSq(query)
+		rowScore = func(pos int) float64 {
+			return vectorScoreSQ8(similarity, query, queryNormSq, embeddedFlatRow(s.payload, pos))
+		}
+	} else {
+		buf := make([]float32, s.payload.Dimensions)
+		rowScore = func(pos int) float64 {
+			decodeEmbeddedFlatRow(embeddedFlatRow(s.payload, pos), buf)
+			return vectorScore(similarity, query, buf)
+		}
+	}
 	score := func(pos int) {
-		decodeEmbeddedFlatRow(embeddedFlatRow(s.payload, pos), buf)
 		top.add(k, embeddedVectorCandidate{
-			globalDoc: s.offset + uint64(s.payload.DocIDs[pos]), score: vectorScore(similarity, query, buf),
+			globalDoc: s.offset + uint64(s.payload.DocIDs[pos]), score: rowScore(pos),
 		})
 	}
 	if filtered {

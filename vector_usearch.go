@@ -20,7 +20,7 @@ const (
 	usearchCompactAction = "compact"
 )
 
-// VectorQuantization selects the native storage type for newly created indexes.
+// VectorQuantization selects the storage encoding for vectors.
 type VectorQuantization string
 
 const (
@@ -30,7 +30,12 @@ const (
 	VectorQuantizationI8   VectorQuantization = "i8"
 	VectorQuantizationE5M2 VectorQuantization = "e5m2"
 	VectorQuantizationB1   VectorQuantization = "b1"
+	VectorQuantizationSQ8  VectorQuantization = "sq8"
 )
+
+func validFlatQuantization(quantization VectorQuantization) bool {
+	return quantization == "" || quantization == VectorQuantizationF32 || quantization == VectorQuantizationSQ8
+}
 
 // USearchVectorOptions controls HNSW construction.
 // Zero values use the USearch defaults selected by this adapter.

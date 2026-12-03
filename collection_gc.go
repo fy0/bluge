@@ -166,6 +166,8 @@ func collectionFileID(name string) (string, uint64, error) {
 		kind, suffix = collectionPartPrefix, collectionVecSuffix
 		if strings.HasSuffix(name, collectionMetaSuffix) {
 			suffix = collectionMetaSuffix
+		} else if strings.HasSuffix(name, collectionRescoreSuffix) {
+			suffix = collectionRescoreSuffix
 		}
 	case strings.HasPrefix(name, collectionLeasePrefix):
 		kind, suffix = collectionLeasePrefix, collectionLeaseSuffix
@@ -243,6 +245,11 @@ func checkCollectionGenerationFiles(ctx context.Context, dir string, g collectio
 		}
 		if err := checkCollectionPayload(collectionPartMetaPath(dir, ref.ID), ref.MetaSize, false); err != nil {
 			return err
+		}
+		if ref.RescoreSize > 0 {
+			if err := checkCollectionPayload(collectionPartRescorePath(dir, ref.ID), ref.RescoreSize, false); err != nil {
+				return err
+			}
 		}
 		checked[ref.ID] = true
 	}

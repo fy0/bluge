@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"sort"
@@ -59,7 +60,7 @@ func (b *EmbeddedUSearchVectorBackend) WithOptions(options USearchVectorOptions)
 }
 
 // WithFlatThreshold returns a copy with an exclusive size threshold for exact Flat payloads.
-// Zero builds only HNSW payloads; both formats are always readable.
+// Zero builds only HNSW payloads. SQ8 requires math.MaxInt and always builds Flat payloads.
 func (b *EmbeddedUSearchVectorBackend) WithFlatThreshold(vectors int) *EmbeddedUSearchVectorBackend {
 	copy := *b
 	copy.flatThreshold = vectors
@@ -79,6 +80,9 @@ func DefaultEmbeddedVectorMergePlanOptions() mergeplan.Options {
 }
 
 func (b *EmbeddedUSearchVectorBackend) validateFlatThreshold() error {
+	if b.options.Quantization == VectorQuantizationSQ8 && b.flatThreshold != math.MaxInt {
+		return errors.New("embedded sq8 requires flat threshold math.MaxInt; usearch HNSW does not support sq8")
+	}
 	if b.flatThreshold < 0 {
 		return fmt.Errorf("embedded vector flat threshold must be non-negative: %d", b.flatThreshold)
 	}
@@ -97,8 +101,8 @@ func (b *EmbeddedUSearchVectorBackend) BuildVectorPayload(field string,
 	if len(records) == 0 {
 		return segment.VectorPayload{}, nil
 	}
-	if len(records) < b.flatThreshold {
-		return buildEmbeddedFlatPayload(records)
+	if len(records) < b.flatThreshold || b.options.Quantization == VectorQuantizationSQ8 {
+		return buildEmbeddedFlatPayload(records, b.flatBackendName())
 	}
 	return b.buildEmbeddedHNSWPayload(field, records)
 }
@@ -263,7 +267,7 @@ func (b *EmbeddedUSearchVectorBackend) OpenSnapshot(snapshot *index.Snapshot) (V
 func (b *EmbeddedUSearchVectorBackend) openEmbeddedPayload(api *usearchNativeAPI, field string,
 	payload segment.VectorPayload) (unsafe.Pointer, error) {
 	switch payload.Backend {
-	case embeddedFlatBackendName:
+	case embeddedFlatBackendName, embeddedFlatSQ8BackendName:
 		return nil, validateEmbeddedFlatPayload(payload)
 	case vectorBackendUSearchName:
 		if *api == nil {

@@ -19,35 +19,43 @@ import (
 )
 
 const (
-	collectionPartPrefix          = "part-"
-	collectionVecSuffix           = ".vec"
-	collectionMetaSuffix          = ".meta"
-	collectionFlatMagic           = "BCFL\x01\x00\x00\x00"
-	collectionFlatHeader          = 32
-	collectionIncrementalMinBase  = 256
-	collectionPartMetadataError   = "invalid part metadata row"
-	collectionNativePartSizeError = "native collection part dimensions or count mismatch"
-	collectionGetVectorAction     = "get collection vector"
-	collectionNativeSaveAction    = "save"
-	collectionNativeReserveAction = "reserve"
+	collectionPartPrefix                 = "part-"
+	collectionVecSuffix                  = ".vec"
+	collectionMetaSuffix                 = ".meta"
+	collectionRescoreSuffix              = ".rescore"
+	collectionFlatMagic                  = "BCFL\x01\x00\x00\x00"
+	collectionFlatHeader                 = 32
+	collectionFlatEncodingF32     uint32 = 0
+	collectionFlatEncodingSQ8     uint32 = 1
+	collectionIncrementalMinBase         = 256
+	collectionPartMetadataError          = "invalid part metadata row"
+	collectionNativePartSizeError        = "native collection part dimensions or count mismatch"
+	collectionGetVectorAction            = "get collection vector"
+	collectionNativeSaveAction           = "save"
+	collectionNativeReserveAction        = "reserve"
 )
 
 type collectionPartRef struct {
-	ID       uint64 `json:"id"`
-	Format   string `json:"format"`
-	Count    uint32 `json:"count"`
-	VecSize  int64  `json:"vec_size"`
-	MetaSize int64  `json:"meta_size"`
+	ID          uint64 `json:"id"`
+	Format      string `json:"format"`
+	Count       uint32 `json:"count"`
+	VecSize     int64  `json:"vec_size"`
+	MetaSize    int64  `json:"meta_size"`
+	RescoreSize int64  `json:"rescore_size,omitempty"`
 }
 
 type collectionPart struct {
-	meta     *collectionPartMeta
-	ownsMeta bool
-	vecMM    mmap.MMap
-	vecFile  *os.File
-	api      usearchNativeAPI
-	handle   unsafe.Pointer
-	spec     VectorSpaceSpec
+	meta         *collectionPartMeta
+	ownsMeta     bool
+	vecMM        mmap.MMap
+	vecFile      *os.File
+	flatQuant    VectorQuantization
+	rescoreMM    mmap.MMap
+	rescoreFile  *os.File
+	rescoreQuant VectorQuantization
+	api          usearchNativeAPI
+	handle       unsafe.Pointer
+	spec         VectorSpaceSpec
 }
 
 func collectionPartVecPath(dir string, partID uint64) string {
@@ -56,6 +64,10 @@ func collectionPartVecPath(dir string, partID uint64) string {
 
 func collectionPartMetaPath(dir string, partID uint64) string {
 	return filepath.Join(dir, fmt.Sprintf(collectionPartPrefix+"%020d"+collectionMetaSuffix, partID))
+}
+
+func collectionPartRescorePath(dir string, partID uint64) string {
+	return filepath.Join(dir, fmt.Sprintf(collectionPartPrefix+"%020d"+collectionRescoreSuffix, partID))
 }
 
 func openCollectionPart(config CollectionConfig, space collectionSpace, ref collectionPartRef,
@@ -87,7 +99,7 @@ func openCollectionPartVectors(config CollectionConfig, space collectionSpace, r
 	if err != nil {
 		return nil, err
 	}
-	p := &collectionPart{vecMM: mm, vecFile: file, spec: space.Spec}
+	p := &collectionPart{vecMM: mm, vecFile: file, spec: space.Spec, flatQuant: space.flatQuantization()}
 	if err := validateCollectionPartHeader(mm, space, ref); err != nil {
 		if !allowRequantization || ref.Format != vectorBackendUSearchName || !collectionNativeMergeHeaderMatches(mm, space.Spec) {
 			return nil, errors.Join(err, p.Close())
@@ -98,7 +110,26 @@ func openCollectionPartVectors(config CollectionConfig, space collectionSpace, r
 			return nil, errors.Join(err, p.Close())
 		}
 	}
+	if ref.RescoreSize > 0 {
+		p.rescoreMM, p.rescoreFile, err = mapCollectionRescore(dir, space, ref)
+		if err != nil {
+			return nil, errors.Join(err, p.Close())
+		}
+		p.rescoreQuant = space.Spec.RescoreQuantization
+	}
 	return p, nil
+}
+
+func mapCollectionRescore(dir string, space collectionSpace, ref collectionPartRef) (mmap.MMap, *os.File, error) {
+	mm, file, err := mapCollectionPartFile(collectionPartRescorePath(dir, ref.ID), ref.RescoreSize, collectionFlatHeader)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !collectionFlatHeaderMatches(mm, space.Spec, space.Spec.RescoreQuantization, ref.Count) {
+		err = fmt.Errorf("%w: invalid rescore part %d header", ErrCollectionCorrupt, ref.ID)
+		return nil, nil, errors.Join(err, mm.Unmap(), file.Close())
+	}
+	return mm, file, nil
 }
 
 func (p *collectionPart) openNative(libraryPath string, count int) error {
@@ -127,6 +158,10 @@ func (p *collectionPart) Close() error {
 	err := p.vecMM.Unmap()
 	err = errors.Join(err, p.vecFile.Close())
 	p.vecMM, p.vecFile = nil, nil
+	if p.rescoreMM != nil {
+		err = errors.Join(err, p.rescoreMM.Unmap(), p.rescoreFile.Close())
+		p.rescoreMM, p.rescoreFile = nil, nil
+	}
 	if p.ownsMeta {
 		err = errors.Join(err, p.meta.Close())
 	}
@@ -134,12 +169,37 @@ func (p *collectionPart) Close() error {
 	return err
 }
 
-func collectionFlatSize(count uint32, dims int) (int, bool) {
+func collectionFlatEncoding(quantization VectorQuantization) uint32 {
+	if quantization == VectorQuantizationSQ8 {
+		return collectionFlatEncodingSQ8
+	}
+	return collectionFlatEncodingF32
+}
+
+func collectionFlatStride(dims int, quantization VectorQuantization) int {
+	if quantization == VectorQuantizationSQ8 {
+		return flatSQ8RowStride(dims)
+	}
+	return dims * embeddedFloat32Bytes
+}
+
+func collectionFlatByteLen(count uint32, dims int, quantization VectorQuantization) (int, bool) {
 	if count == 0 || dims <= 0 || uint64(dims) > math.MaxUint32 {
 		return 0, false
 	}
-	size, err := embeddedFlatByteLen(int(count), uint32(dims))
-	if err != nil || size > math.MaxInt-collectionFlatHeader {
+	stride := uint64(dims) * embeddedFloat32Bytes
+	if quantization == VectorQuantizationSQ8 {
+		stride = 4 + uint64(dims)
+	}
+	if uint64(count) > uint64(math.MaxInt)/stride {
+		return 0, false
+	}
+	return int(uint64(count) * stride), true
+}
+
+func collectionFlatSize(count uint32, dims int, quantization VectorQuantization) (int, bool) {
+	size, ok := collectionFlatByteLen(count, dims, quantization)
+	if !ok || size > math.MaxInt-collectionFlatHeader {
 		return 0, false
 	}
 	return collectionFlatHeader + size, true
@@ -148,7 +208,7 @@ func collectionFlatSize(count uint32, dims int) (int, bool) {
 func validateCollectionPartHeader(data []byte, space collectionSpace, ref collectionPartRef) error {
 	switch ref.Format {
 	case vectorBackendFlatName:
-		if collectionFlatHeaderMatches(data, space.Spec, ref.Count) {
+		if collectionFlatHeaderMatches(data, space.Spec, space.flatQuantization(), ref.Count) {
 			return nil
 		}
 	case vectorBackendUSearchName:
@@ -171,12 +231,12 @@ func collectionNativeMergeHeaderMatches(data []byte, spec VectorSpaceSpec) bool 
 	return false
 }
 
-func collectionFlatHeaderMatches(data []byte, spec VectorSpaceSpec, count uint32) bool {
-	size, ok := collectionFlatSize(count, spec.Dims)
+func collectionFlatHeaderMatches(data []byte, spec VectorSpaceSpec, quantization VectorQuantization, count uint32) bool {
+	size, ok := collectionFlatSize(count, spec.Dims, quantization)
 	return ok && len(data) == size && string(data[:8]) == collectionFlatMagic &&
 		binary.LittleEndian.Uint32(data[8:]) == count && binary.LittleEndian.Uint32(data[12:]) == uint32(spec.Dims) &&
 		binary.LittleEndian.Uint32(data[16:]) == collectionFlatMetric(spec.Similarity) &&
-		binary.LittleEndian.Uint32(data[20:]) == 0 && binary.LittleEndian.Uint32(data[28:]) == 0
+		binary.LittleEndian.Uint32(data[20:]) == collectionFlatEncoding(quantization) && binary.LittleEndian.Uint32(data[28:]) == 0
 }
 
 func collectionFlatMetric(similarity VectorSimilarity) uint32 {
@@ -207,17 +267,68 @@ func verifyCollectionPart(dir string, space collectionSpace, ref collectionPartR
 	if ref.Format == vectorBackendFlatName && crc32.ChecksumIEEE(mm[collectionFlatHeader:]) != binary.LittleEndian.Uint32(mm[24:]) {
 		return fmt.Errorf("%w: flat collection part checksum mismatch", ErrCollectionCorrupt)
 	}
+	if ref.RescoreSize > 0 {
+		rescore, rescoreFile, err := mapCollectionRescore(dir, space, ref)
+		if err != nil {
+			return err
+		}
+		defer func() { retErr = errors.Join(retErr, rescore.Unmap(), rescoreFile.Close()) }()
+		if crc32.ChecksumIEEE(rescore[collectionFlatHeader:]) != binary.LittleEndian.Uint32(rescore[24:]) {
+			return fmt.Errorf("%w: rescore collection part checksum mismatch", ErrCollectionCorrupt)
+		}
+	}
 	return nil
 }
 
 func (p *collectionPart) readVector(key uint64, dst []float32) error {
-	if p.handle != nil {
+	data, quantization := p.vecMM, p.flatQuant
+	if p.rescoreMM != nil {
+		data, quantization = p.rescoreMM, p.rescoreQuant
+	} else if p.handle != nil {
 		return usearchNativeStatus(p.api, p.handle, p.api.get(p.handle, key, dst), collectionGetVectorAction)
 	}
-	stride := p.spec.Dims * embeddedFloat32Bytes
-	start := collectionFlatHeader + int(key-1)*stride
-	decodeEmbeddedFlatRow(p.vecMM[start:start+stride], dst)
+	row := collectionFlatRow(data, collectionFlatStride(p.spec.Dims, quantization), key)
+	if quantization == VectorQuantizationSQ8 {
+		decodeFlatSQ8Row(row, dst)
+	} else {
+		decodeEmbeddedFlatRow(row, dst)
+	}
 	return nil
+}
+
+func collectionFlatRow(data []byte, stride int, key uint64) []byte {
+	start := collectionFlatHeader + int(key-1)*stride
+	return data[start : start+stride]
+}
+
+type collectionFlatScorer struct {
+	data        []byte
+	stride      int
+	similarity  VectorSimilarity
+	sq8         bool
+	query       []float32
+	queryNormSq float64
+	buf         []float32
+}
+
+func newCollectionFlatScorer(data []byte, spec VectorSpaceSpec, quantization VectorQuantization, query []float32) collectionFlatScorer {
+	scorer := collectionFlatScorer{data: data, stride: collectionFlatStride(spec.Dims, quantization),
+		similarity: spec.Similarity, sq8: quantization == VectorQuantizationSQ8, query: query}
+	if scorer.sq8 {
+		scorer.queryNormSq = flatQueryNormSq(query)
+	} else {
+		scorer.buf = make([]float32, spec.Dims)
+	}
+	return scorer
+}
+
+func (s *collectionFlatScorer) score(key uint64) float64 {
+	row := collectionFlatRow(s.data, s.stride, key)
+	if s.sq8 {
+		return vectorScoreSQ8(s.similarity, s.query, s.queryNormSq, row)
+	}
+	decodeEmbeddedFlatRow(row, s.buf)
+	return vectorScore(s.similarity, s.query, s.buf)
 }
 
 func collectionKeyStale(stale *roaring.Bitmap, key uint64) bool {
@@ -344,16 +455,13 @@ func (p *collectionPart) searchPrepared(query []float32, k int, plan collectionP
 
 func (p *collectionPart) searchFlat(query []float32, k int, allowed, excluded []uint64) ([]VectorHit, error) {
 	hits := make(flatVectorHitHeap, 0, k)
-	buf := make([]float32, p.spec.Dims)
+	scorer := newCollectionFlatScorer(p.vecMM, p.spec, p.flatQuant, query)
 	score := func(key uint64) error {
 		id, ok := p.meta.IDBytes(key)
 		if !ok {
 			return fmt.Errorf("%w: invalid flat part ID", ErrCollectionCorrupt)
 		}
-		if err := p.readVector(key, buf); err != nil {
-			return err
-		}
-		hits.add(VectorHit{ID: Identifier(collectionMappedString(id)), Score: vectorScore(p.spec.Similarity, query, buf)}, k)
+		hits.add(VectorHit{ID: Identifier(collectionMappedString(id)), Score: scorer.score(key)}, k)
 		return nil
 	}
 	if allowed != nil {
@@ -378,6 +486,9 @@ func (p *collectionPart) searchFlat(query []float32, k int, allowed, excluded []
 }
 
 func (p *collectionPart) searchNative(query []float32, k, count int, allowed, excluded []uint64) ([]VectorHit, error) {
+	if p.rescoreMM != nil {
+		return p.searchRescore(query, k, count, allowed, excluded)
+	}
 	for request := k + min(1, count-k); ; request += min(request, count-request) {
 		keys, distances, err := searchUSearchWithKeys(p.api, p.handle, query, request, allowed, excluded)
 		if err != nil {
@@ -387,6 +498,31 @@ func (p *collectionPart) searchNative(query []float32, k, count int, allowed, ex
 			return p.nativeTopHits(keys, distances, k)
 		}
 	}
+}
+
+func (p *collectionPart) searchRescore(query []float32, k, count int, allowed, excluded []uint64) ([]VectorHit, error) {
+	oversample := p.spec.RescoreOversample
+	if oversample <= 0 {
+		oversample = 10
+	}
+	request := count
+	if k <= count/oversample {
+		request = min(count, max(200, k*oversample))
+	}
+	keys, _, err := searchUSearchWithKeys(p.api, p.handle, query, request, allowed, excluded)
+	if err != nil {
+		return nil, err
+	}
+	hits := make(flatVectorHitHeap, 0, min(len(keys), k))
+	scorer := newCollectionFlatScorer(p.rescoreMM, p.spec, p.rescoreQuant, query)
+	for _, key := range keys {
+		id, ok := p.meta.IDBytes(key)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid native part key %d", ErrCollectionCorrupt, key)
+		}
+		hits.add(VectorHit{ID: Identifier(collectionMappedString(id)), Score: scorer.score(key)}, k)
+	}
+	return cloneCollectionHitIDs(hits), nil
 }
 
 func (p *collectionPart) nativeTopHits(keys []uint64, distances []float32, k int) ([]VectorHit, error) {
@@ -428,7 +564,7 @@ func buildCollectionPart(config CollectionConfig, space collectionSpace, staging
 	}
 	if collectionPartFormat(space, len(records)) == vectorBackendFlatName {
 		ref.Format = vectorBackendFlatName
-		ref.VecSize, err = writeCollectionFlat(vecPath, space.Spec, records)
+		ref.VecSize, err = writeCollectionFlat(vecPath, space.Spec, space.flatQuantization(), records)
 	} else {
 		file, createErr := os.CreateTemp(staging, usearchTempPattern+collectionVecSuffix) // #nosec G703
 		if createErr != nil {
@@ -439,6 +575,10 @@ func buildCollectionPart(config CollectionConfig, space collectionSpace, staging
 			return ref, "", "", err
 		}
 		ref.VecSize, err = writeCollectionNative(config, space, vecPath, records)
+		if err == nil && space.Spec.RescoreQuantization != "" {
+			path := collectionPartRescorePath(staging, partID)
+			ref.RescoreSize, err = writeCollectionFlat(path, space.Spec, space.Spec.RescoreQuantization, records)
+		}
 	}
 	return ref, vecPath, metaPath, err
 }
@@ -450,9 +590,9 @@ func collectionPartFormat(space collectionSpace, count int) string {
 	return vectorBackendUSearchName
 }
 
-func writeCollectionFlat(path string, spec VectorSpaceSpec, records []VectorRecord) (int64, error) {
+func writeCollectionFlat(path string, spec VectorSpaceSpec, quantization VectorQuantization, records []VectorRecord) (int64, error) {
 	count := uint32(len(records))
-	size, ok := collectionFlatSize(count, spec.Dims)
+	size, ok := collectionFlatSize(count, spec.Dims, quantization)
 	if !ok {
 		return 0, ErrVectorInvalidDimension
 	}
@@ -461,10 +601,15 @@ func writeCollectionFlat(path string, spec VectorSpaceSpec, records []VectorReco
 	binary.LittleEndian.PutUint32(header[8:], count)
 	binary.LittleEndian.PutUint32(header[12:], uint32(spec.Dims))
 	binary.LittleEndian.PutUint32(header[16:], collectionFlatMetric(spec.Similarity))
+	binary.LittleEndian.PutUint32(header[20:], collectionFlatEncoding(quantization))
 	err := writeCollectionChecksummedFile(path, header[:], 24, func(w *bufio.Writer) error {
-		row := make([]byte, spec.Dims*embeddedFloat32Bytes)
+		row := make([]byte, collectionFlatStride(spec.Dims, quantization))
 		for _, record := range records {
-			encodeEmbeddedFlatRow(row, record.Vector)
+			if quantization == VectorQuantizationSQ8 {
+				encodeFlatSQ8Row(row, record.Vector)
+			} else {
+				encodeEmbeddedFlatRow(row, record.Vector)
+			}
 			if _, err := w.Write(row); err != nil {
 				return err
 			}
@@ -510,6 +655,9 @@ func saveCollectionNative(config CollectionConfig, space collectionSpace, path s
 
 func (b *collectionPartBuilder) updateCollectionNativePart(ref collectionPartRef, meta *collectionPartMeta,
 	stale *roaring.Bitmap, additions []VectorRecord) (bool, error) {
+	if b.space.Spec.RescoreQuantization != "" {
+		return false, nil
+	}
 	live := collectionPartLiveCount(ref, stale)
 	finalCount := live + len(additions)
 	if ref.Format != vectorBackendUSearchName || collectionPartFormat(b.space, finalCount) != vectorBackendUSearchName ||

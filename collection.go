@@ -96,17 +96,19 @@ func (c CollectionConfig) normalized() (CollectionConfig, error) {
 }
 
 type VectorSpaceSpec struct {
-	ID                string             `json:"id"`
-	Field             string             `json:"field"`
-	Model             string             `json:"model"`
-	ModelRevision     string             `json:"model_revision"`
-	Preprocessing     string             `json:"preprocessing"`
-	Dims              int                `json:"dims"`
-	Similarity        VectorSimilarity   `json:"similarity"`
-	Storage           string             `json:"storage,omitempty"`
-	Quantization      VectorQuantization `json:"quantization,omitempty"`
-	SegmentMaxVectors int                `json:"segment_max_vectors,omitempty"`
-	FlatThreshold     int                `json:"flat_threshold,omitempty"`
+	ID                  string             `json:"id"`
+	Field               string             `json:"field"`
+	Model               string             `json:"model"`
+	ModelRevision       string             `json:"model_revision"`
+	Preprocessing       string             `json:"preprocessing"`
+	Dims                int                `json:"dims"`
+	Similarity          VectorSimilarity   `json:"similarity"`
+	Storage             string             `json:"storage,omitempty"`
+	Quantization        VectorQuantization `json:"quantization,omitempty"`
+	SegmentMaxVectors   int                `json:"segment_max_vectors,omitempty"`
+	FlatThreshold       int                `json:"flat_threshold,omitempty"`
+	RescoreQuantization VectorQuantization `json:"rescore_quantization,omitempty"`
+	RescoreOversample   int                `json:"rescore_oversample,omitempty"`
 }
 
 func (s VectorSpaceSpec) validate() error {
@@ -131,6 +133,9 @@ func (s VectorSpaceSpec) validate() error {
 	}
 	if s.SegmentMaxVectors < 0 || s.FlatThreshold < 0 {
 		return errors.New("vector part limits must not be negative")
+	}
+	if s.RescoreOversample < 0 {
+		return errors.New("rescore oversample must not be negative")
 	}
 	return nil
 }

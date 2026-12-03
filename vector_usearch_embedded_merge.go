@@ -32,7 +32,7 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	if err != nil || plan.live == 0 {
 		return segment.VectorPayload{}, err
 	}
-	if plan.live < b.flatThreshold {
+	if plan.live < b.flatThreshold || b.options.Quantization == VectorQuantizationSQ8 {
 		return b.mergeEmbeddedFlat(plan)
 	}
 	options, err := b.options.normalized()
@@ -95,7 +95,7 @@ func planEmbeddedMerge(inputs []segment.VectorMergeInput) (embeddedMergePlan, er
 func validateEmbeddedMergeInput(input segment.VectorMergeInput) (int, error) {
 	switch input.Payload.Backend {
 	case vectorBackendUSearchName:
-	case embeddedFlatBackendName:
+	case embeddedFlatBackendName, embeddedFlatSQ8BackendName:
 		if err := validateEmbeddedFlatPayload(input.Payload); err != nil {
 			return 0, err
 		}
@@ -129,11 +129,12 @@ func (plan embeddedMergePlan) payload(backend string, docs []uint32, data []byte
 }
 
 func (b *EmbeddedUSearchVectorBackend) mergeEmbeddedFlat(plan embeddedMergePlan) (segment.VectorPayload, error) {
-	size, err := embeddedFlatByteLen(plan.live, plan.dimensions)
+	backend := b.flatBackendName()
+	size, err := embeddedFlatByteLen(plan.live, plan.dimensions, backend)
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
-	payload := plan.payload(embeddedFlatBackendName, make([]uint32, plan.live), make([]byte, size))
+	payload := plan.payload(backend, make([]uint32, plan.live), make([]byte, size))
 	var api usearchNativeAPI
 	pos := 0
 	for _, input := range plan.inputs {
@@ -143,12 +144,11 @@ func (b *EmbeddedUSearchVectorBackend) mergeEmbeddedFlat(plan embeddedMergePlan)
 				return segment.VectorPayload{}, err
 			}
 		}
-		err = visitEmbeddedMergeRows(api, input, func(doc uint32, raw []byte, vector []float32) error {
-			row := embeddedFlatRow(payload, pos)
+		err = visitEmbeddedMergeRows(api, input, backend, func(doc uint32, raw []byte, vector []float32) error {
 			if raw != nil {
-				copy(row, raw)
+				copy(embeddedFlatRow(payload, pos), raw)
 			} else {
-				encodeEmbeddedFlatRow(row, vector)
+				encodeEmbeddedFlatPayloadRow(payload, pos, vector)
 			}
 			payload.DocIDs[pos] = doc
 			pos++
@@ -161,7 +161,7 @@ func (b *EmbeddedUSearchVectorBackend) mergeEmbeddedFlat(plan embeddedMergePlan)
 	return payload, nil
 }
 
-func visitEmbeddedMergeRows(api usearchNativeAPI, input embeddedMergeInput,
+func visitEmbeddedMergeRows(api usearchNativeAPI, input embeddedMergeInput, targetBackend string,
 	visit func(doc uint32, raw []byte, vector []float32) error) error {
 	if input.live == 0 {
 		return nil
@@ -178,6 +178,8 @@ func visitEmbeddedMergeRows(api usearchNativeAPI, input embeddedMergeInput,
 			api.destroy(source)
 			runtime.KeepAlive(payload.Data)
 		}()
+	}
+	if source != nil || payload.Backend != targetBackend {
 		vector = make([]float32, payload.Dimensions)
 	}
 	for pos, doc := range payload.DocIDs {
@@ -186,10 +188,20 @@ func visitEmbeddedMergeRows(api usearchNativeAPI, input embeddedMergeInput,
 			continue
 		}
 		var raw []byte
-		if source == nil {
-			raw = embeddedFlatRow(payload, pos)
-		} else if err := getEmbeddedMergeVector(api, source, uint64(pos+1), vector); err != nil {
-			return err
+		if source != nil {
+			if err := getEmbeddedMergeVector(api, source, uint64(pos+1), vector); err != nil {
+				return err
+			}
+		} else {
+			row := embeddedFlatRow(payload, pos)
+			switch payload.Backend {
+			case targetBackend:
+				raw = row
+			case embeddedFlatSQ8BackendName:
+				decodeFlatSQ8Row(row, vector)
+			default:
+				decodeEmbeddedFlatRow(row, vector)
+			}
 		}
 		if err := visit(uint32(mapped), raw, vector); err != nil {
 			return err
@@ -261,15 +273,7 @@ func finishEmbeddedHNSWMerge(api usearchNativeAPI, target unsafe.Pointer, plan e
 
 func addEmbeddedMergeRows(api usearchNativeAPI, adder *usearchBatchAdder, inputs []embeddedMergeInput,
 	baseIdx int, slots *embeddedMergeSlots) error {
-	var decoded []float32
-	add := func(doc uint32, raw []byte, vector []float32) error {
-		if raw != nil {
-			if decoded == nil {
-				decoded = make([]float32, adder.dimensions)
-			}
-			decodeEmbeddedFlatRow(raw, decoded)
-			vector = decoded
-		}
+	add := func(doc uint32, _ []byte, vector []float32) error {
 		key := slots.takeKey()
 		if key > uint64(len(slots.docs)) {
 			return errors.New("embedded merge exhausted vector keys")
@@ -284,7 +288,7 @@ func addEmbeddedMergeRows(api usearchNativeAPI, adder *usearchBatchAdder, inputs
 	}
 	for pos, input := range inputs {
 		if pos != baseIdx {
-			if err := visitEmbeddedMergeRows(api, input, add); err != nil {
+			if err := visitEmbeddedMergeRows(api, input, vectorBackendUSearchName, add); err != nil {
 				return err
 			}
 		}
