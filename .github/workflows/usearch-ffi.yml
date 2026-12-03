@@ -521,7 +521,7 @@ jobs:
           jq -n \
             --arg adapter_version "$adapter_version" \
             --arg binary "${{ matrix.binary }}" \
-            --arg bluge_version "$blugeVersion" \
+            --arg bluge_version "$bluge_version" \
             --arg engine "usearch" \
             --arg source_commit "${{ github.sha }}" \
             --arg usearch_version "$usearch_version" \
