@@ -12,7 +12,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/fy0/bluge/search"
 )
 
 func TestVectorSearchRequestAndHybridSearch(t *testing.T) {
@@ -80,6 +84,94 @@ func TestVectorSearchRequestAndHybridSearch(t *testing.T) {
 		if hit.TextRank == 0 || hit.VectorRank == 0 {
 			t.Fatalf("expected both branch ranks in hybrid hit: %+v", hit)
 		}
+	}
+	testHybridConcurrentFilter(t, reader.HybridSearch, "embedding")
+}
+
+type hybridTestSearch func(context.Context, *HybridSearchRequest) ([]HybridHit, error)
+
+func testHybridConcurrentFilter(t *testing.T, run hybridTestSearch, field string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	text := NewMatchQuery("apple").SetField("body")
+	vector := NewVectorSearchRequest(field, []float32{0, 1})
+	vectorOnly, err := run(ctx, NewHybridSearchRequest(nil, vector).SetK(1))
+	if err != nil || len(vectorOnly) != 1 || vectorOnly[0].VectorRank != 1 || vectorOnly[0].TextRank != 0 {
+		t.Fatalf("unexpected vector-only hybrid hits: %+v, err: %v", vectorOnly, err)
+	}
+	baseline, err := run(ctx, NewHybridSearchRequest(text, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	textScores := make(map[Identifier]float64, len(baseline))
+	for _, hit := range baseline {
+		textScores[hit.ID] = hit.TextScore
+	}
+	filter := NewTermsQuery("_id", batch3Terms("red")...)
+	var opened atomic.Int32
+	both := make(chan struct{})
+	probe := filterQueryFunc(func(reader search.Reader, options search.SearcherOptions) (search.Searcher, error) {
+		if opened.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			return filter.Searcher(reader, options)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	request := NewHybridSearchRequest(text, vector).SetFilter(probe)
+	hits, err := run(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != "red" || hits[0].TextRank != 1 || hits[0].VectorRank != 1 ||
+		hits[0].TextScore != textScores["red"] || opened.Load() != 2 {
+		t.Fatalf("unexpected concurrent hybrid hits: %+v", hits)
+	}
+	testHybridBranchErrors(t, run, text, vector)
+}
+
+func testHybridBranchErrors(t *testing.T, run hybridTestSearch, text Query, vector *VectorSearchRequest) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	textErr := errors.New("text branch failed")
+	badText := filterQueryFunc(func(search.Reader, search.SearcherOptions) (search.Searcher, error) {
+		return nil, textErr
+	})
+	if _, err := run(ctx, NewHybridSearchRequest(badText, vector)); !errors.Is(err, textErr) {
+		t.Fatalf("text error = %v, want %v", err, textErr)
+	}
+	badVector := NewVectorSearchRequest("", []float32{0, 1})
+	if _, err := run(ctx, NewHybridSearchRequest(text, badVector)); !errors.Is(err, ErrVectorInvalidRequest) {
+		t.Fatalf("vector error = %v, want %v", err, ErrVectorInvalidRequest)
+	}
+
+	started := make(chan struct{}, 2)
+	blockingFilter := filterQueryFunc(func(reader search.Reader, options search.SearcherOptions) (search.Searcher, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return NewMatchAllQuery().Searcher(reader, options)
+	})
+	result := make(chan error, 1)
+	go func() {
+		_, err := run(ctx, NewHybridSearchRequest(text, vector).SetFilter(blockingFilter))
+		result <- err
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			<-result
+			t.Fatal("both branches did not start before cancellation")
+		}
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("hybrid cancellation error = %v", err)
 	}
 }
 

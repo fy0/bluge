@@ -129,6 +129,7 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (search.Document
 		err = r.config.SearchStartFunc(memNeeded)
 	}
 	if err != nil {
+		_ = searcher.Close()
 		return nil, err
 	}
 	if r.config.SearchEndFunc != nil {
@@ -184,7 +185,7 @@ func (r *Reader) vectorFilterDocumentNumbers(ctx context.Context, filter Query) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	iterator, err := r.Search(ctx, NewAllMatches(filter))
+	iterator, err := r.Search(ctx, NewAllMatches(filter).SetScore(scoreNone))
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +196,9 @@ func (r *Reader) vectorFilterDocumentNumbers(ctx context.Context, filter Query) 
 			return nil, err
 		}
 		if match == nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			slices.Sort(allowed)
 			return allowed, nil
 		}

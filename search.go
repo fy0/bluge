@@ -204,6 +204,8 @@ type AllMatches struct {
 	BaseSearch
 }
 
+const scoreNone = "none"
+
 func NewAllMatches(q Query) *AllMatches {
 	return &AllMatches{
 		BaseSearch: BaseSearch{
@@ -231,6 +233,11 @@ func (s *AllMatches) ExplainScores() *AllMatches {
 
 func (s *AllMatches) IncludeLocations() *AllMatches {
 	s.options.IncludeLocations = true
+	return s
+}
+
+func (s *AllMatches) SetScore(mode string) *AllMatches {
+	s.options.Score = mode
 	return s
 }
 

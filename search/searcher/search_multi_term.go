@@ -93,9 +93,7 @@ func newMultiTermSearcherInternal(indexReader search.Reader,
 	searcher, err := newDisjunctionSearcher(indexReader, searchers, 0, compScorer, options,
 		limit)
 	if err != nil {
-		for _, s := range searchers {
-			_ = s.Close()
-		}
+		closeSearchers(searchers)
 		return nil, err
 	}
 
@@ -124,27 +122,22 @@ func optimizeMultiTermSearcher(indexReader search.Reader, terms []string, termBo
 		}
 		batch, err := makeBatchSearchers(indexReader, batchTerms, batchBoosts, field, boost, scorer, options)
 		if err != nil {
+			if finalSearcher != nil {
+				_ = finalSearcher.Close()
+			}
 			return nil, err
 		}
 		if finalSearcher != nil {
 			batch = append(batch, finalSearcher)
 		}
-		cleanup := func() {
-			for _, searcher := range batch {
-				if searcher != nil {
-					_ = searcher.Close()
-				}
-			}
-		}
-		finalSearcher, err = optimizeCompositeSearcher("disjunction:unadorned",
+		finalSearcher, err = optimizeCompositeSearcher(disjunctionUnadorned,
 			indexReader, batch, options)
-		// all searchers in batch should be closed, regardless of error or optimization failure
-		// either we're returning, or continuing and only finalSearcher is needed for next loop
-		cleanup()
 		if err != nil {
+			closeSearchers(batch)
 			return nil, err
 		}
 		if finalSearcher == nil {
+			closeSearchers(batch)
 			return nil, fmt.Errorf("unable to optimize")
 		}
 	}
@@ -154,13 +147,6 @@ func optimizeMultiTermSearcher(indexReader search.Reader, terms []string, termBo
 func makeBatchSearchers(indexReader search.Reader, terms []string, termBoosts []float64, field string,
 	boost float64, scorer search.Scorer, options search.SearcherOptions) ([]search.Searcher, error) {
 	qsearchers := make([]search.Searcher, len(terms))
-	qsearchersClose := func() {
-		for _, searcher := range qsearchers {
-			if searcher != nil {
-				_ = searcher.Close()
-			}
-		}
-	}
 	for i, term := range terms {
 		var err error
 		if termBoosts != nil {
@@ -169,7 +155,7 @@ func makeBatchSearchers(indexReader search.Reader, terms []string, termBoosts []
 			qsearchers[i], err = NewTermSearcher(indexReader, term, field, boost, scorer, options)
 		}
 		if err != nil {
-			qsearchersClose()
+			closeSearchers(qsearchers)
 			return nil, err
 		}
 	}
@@ -191,27 +177,22 @@ func optimizeMultiTermSearcherBytes(indexReader search.Reader, terms [][]byte,
 		}
 		batch, err := makeBatchSearchersBytes(indexReader, batchTerms, field, boost, scorer, options)
 		if err != nil {
+			if finalSearcher != nil {
+				_ = finalSearcher.Close()
+			}
 			return nil, err
 		}
 		if finalSearcher != nil {
 			batch = append(batch, finalSearcher)
 		}
-		cleanup := func() {
-			for _, searcher := range batch {
-				if searcher != nil {
-					_ = searcher.Close()
-				}
-			}
-		}
-		finalSearcher, err = optimizeCompositeSearcher("disjunction:unadorned",
+		finalSearcher, err = optimizeCompositeSearcher(disjunctionUnadorned,
 			indexReader, batch, options)
-		// all searchers in batch should be closed, regardless of error or optimization failure
-		// either we're returning, or continuing and only finalSearcher is needed for next loop
-		cleanup()
 		if err != nil {
+			closeSearchers(batch)
 			return nil, err
 		}
 		if finalSearcher == nil {
+			closeSearchers(batch)
 			return nil, fmt.Errorf("unable to optimize")
 		}
 	}
@@ -221,18 +202,11 @@ func optimizeMultiTermSearcherBytes(indexReader search.Reader, terms [][]byte,
 func makeBatchSearchersBytes(indexReader search.Reader, terms [][]byte, field string,
 	boost float64, scorer search.Scorer, options search.SearcherOptions) ([]search.Searcher, error) {
 	qsearchers := make([]search.Searcher, len(terms))
-	qsearchersClose := func() {
-		for _, searcher := range qsearchers {
-			if searcher != nil {
-				_ = searcher.Close()
-			}
-		}
-	}
 	for i, term := range terms {
 		var err error
 		qsearchers[i], err = NewTermSearcherBytes(indexReader, term, field, boost, scorer, options)
 		if err != nil {
-			qsearchersClose()
+			closeSearchers(qsearchers)
 			return nil, err
 		}
 	}

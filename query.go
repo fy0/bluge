@@ -75,10 +75,7 @@ func (s querySlice) searchers(i search.Reader, options search.SearcherOptions) (
 		var sr search.Searcher
 		sr, err = q.Searcher(i, options)
 		if err != nil {
-			// close all the already opened searchers
-			for _, rvs := range rv {
-				_ = rvs.Close()
-			}
+			closeQuerySearchers(rv...)
 			return nil, err
 		}
 		rv = append(rv, sr)
@@ -91,15 +88,42 @@ func (s querySlice) disjunction(i search.Reader, options search.SearcherOptions,
 	if err != nil {
 		return nil, err
 	}
-	return searcher.NewDisjunctionSearcher(i, constituents, min, similarity.NewCompositeSumScorer(), options)
+	result, err := searcher.NewDisjunctionSearcher(i, constituents, min, similarity.NewCompositeSumScorer(), options)
+	if err != nil {
+		closeQuerySearchers(constituents...)
+	}
+	return result, err
 }
 
-func (s querySlice) conjunction(i search.Reader, options search.SearcherOptions) (search.Searcher, error) {
+func (s querySlice) conjunction(i search.Reader, options search.SearcherOptions, filter bool) (search.Searcher, error) {
 	constituents, err := s.searchers(i, options)
 	if err != nil {
 		return nil, err
 	}
-	return searcher.NewConjunctionSearcher(i, constituents, similarity.NewCompositeSumScorer(), options)
+	if filter {
+		for _, child := range constituents {
+			if replaceMatchNoneWithNil(child) == nil {
+				closeQuerySearchers(constituents...)
+				return searcher.NewMatchNoneSearcher(i, options)
+			}
+		}
+		if len(constituents) == 1 {
+			return constituents[0], nil
+		}
+	}
+	result, err := searcher.NewConjunctionSearcher(i, constituents, similarity.NewCompositeSumScorer(), options)
+	if err != nil {
+		closeQuerySearchers(constituents...)
+	}
+	return result, err
+}
+
+func closeQuerySearchers(searchers ...search.Searcher) {
+	for _, child := range searchers {
+		if child != nil {
+			_ = child.Close()
+		}
+	}
 }
 
 type validatableQuery interface {
@@ -120,6 +144,7 @@ type BooleanQuery struct {
 	musts     querySlice
 	shoulds   querySlice
 	mustNots  querySlice
+	filters   querySlice
 	boost     *boost
 	scorer    search.CompositeScorer
 	minShould int
@@ -128,9 +153,9 @@ type BooleanQuery struct {
 // NewBooleanQuery creates a compound Query composed
 // of several other Query objects.
 // These other query objects are added using the
-// AddMust() AddShould() and AddMustNot() methods.
+// AddMust(), AddShould(), AddMustNot() and AddFilter() methods.
 // Result documents must satisfy ALL of the
-// must Queries.
+// must and filter Queries. Filters do not contribute to scores.
 // Result documents must satisfy NONE of the must not
 // Queries.
 // Result documents that ALSO satisfy any of the should
@@ -176,6 +201,17 @@ func (q *BooleanQuery) MustNots() []Query {
 	return q.mustNots
 }
 
+// AddFilter adds required queries that do not contribute to scoring.
+func (q *BooleanQuery) AddFilter(queries ...Query) *BooleanQuery {
+	q.filters = append(q.filters, queries...)
+	return q
+}
+
+// Filters returns the required, non-scoring queries.
+func (q *BooleanQuery) Filters() []Query {
+	return q.filters
+}
+
 // MinShould returns the minimum number of should queries that need to match
 func (q *BooleanQuery) MinShould() int {
 	return q.minShould
@@ -201,11 +237,9 @@ func (q *BooleanQuery) initPrimarySearchers(i search.Reader, options search.Sear
 	}
 
 	if len(q.musts) > 0 {
-		mustSearcher, err = q.musts.conjunction(i, options)
+		mustSearcher, err = q.musts.conjunction(i, options, false)
 		if err != nil {
-			if mustNotSearcher != nil {
-				_ = mustNotSearcher.Close()
-			}
+			closeQuerySearchers(mustNotSearcher)
 			return nil, nil, nil, err
 		}
 	}
@@ -213,12 +247,7 @@ func (q *BooleanQuery) initPrimarySearchers(i search.Reader, options search.Sear
 	if len(q.shoulds) > 0 {
 		shouldSearcher, err = q.shoulds.disjunction(i, options, q.minShould)
 		if err != nil {
-			if mustNotSearcher != nil {
-				_ = mustNotSearcher.Close()
-			}
-			if mustSearcher != nil {
-				_ = mustSearcher.Close()
-			}
+			closeQuerySearchers(mustNotSearcher, mustSearcher)
 			return nil, nil, nil, err
 		}
 	}
@@ -226,9 +255,27 @@ func (q *BooleanQuery) initPrimarySearchers(i search.Reader, options search.Sear
 	return mustSearcher, shouldSearcher, mustNotSearcher, nil
 }
 
-func (q *BooleanQuery) Searcher(i search.Reader, options search.SearcherOptions) (rv search.Searcher, err error) {
+func (q *BooleanQuery) Searcher(i search.Reader, options search.SearcherOptions) (search.Searcher, error) {
+	var filterSearcher search.Searcher
+	if len(q.filters) > 0 {
+		filterOpts := options
+		filterOpts.Score = scoreNone
+		filterOpts.IncludeTermVectors = false
+		filterOpts.Explain = false
+		var err error
+		filterSearcher, err = q.filters.conjunction(i, filterOpts, true)
+		if err != nil {
+			return nil, err
+		}
+		if replaceMatchNoneWithNil(filterSearcher) == nil {
+			closeQuerySearchers(filterSearcher)
+			return searcher.NewMatchNoneSearcher(i, options)
+		}
+	}
+
 	mustSearcher, shouldSearcher, mustNotSearcher, err := q.initPrimarySearchers(i, options)
 	if err != nil {
+		closeQuerySearchers(filterSearcher)
 		return nil, err
 	}
 
@@ -236,22 +283,48 @@ func (q *BooleanQuery) Searcher(i search.Reader, options search.SearcherOptions)
 	shouldSearcher = replaceMatchNoneWithNil(shouldSearcher)
 	mustNotSearcher = replaceMatchNoneWithNil(mustNotSearcher)
 
+	if filterSearcher == nil {
+		return q.unfilteredSearcher(i, mustSearcher, shouldSearcher, mustNotSearcher, options)
+	}
+	if (len(q.musts) > 0 && mustSearcher == nil) || (q.minShould > 0 && shouldSearcher == nil) {
+		closeQuerySearchers(mustSearcher, shouldSearcher, mustNotSearcher, filterSearcher)
+		return searcher.NewMatchNoneSearcher(i, options)
+	}
+	if mustSearcher == nil && (shouldSearcher == nil || q.minShould == 0) {
+		return searcher.NewFilterDrivenSearcher(filterSearcher, shouldSearcher, mustNotSearcher,
+			q.compositeScorer(nil, shouldSearcher), options), nil
+	}
+	primary, err := searcher.NewBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher,
+		q.compositeScorer(mustSearcher, shouldSearcher), options)
+	if err != nil {
+		closeQuerySearchers(mustSearcher, shouldSearcher, mustNotSearcher, filterSearcher)
+		return nil, err
+	}
+	return searcher.NewFilterMatchSearcher(primary, filterSearcher), nil
+}
+
+func (q *BooleanQuery) unfilteredSearcher(i search.Reader, mustSearcher, shouldSearcher, mustNotSearcher search.Searcher,
+	options search.SearcherOptions) (search.Searcher, error) {
 	if mustSearcher == nil && shouldSearcher == nil && mustNotSearcher == nil {
 		// if all 3 are nil, return MatchNone
 		return searcher.NewMatchNoneSearcher(i, options)
-		// } else if mustSearcher == nil && shouldSearcher != nil && mustNotSearcher == nil {
-		//	DISABLED optimization, if only should searcher, just return it instead
-		//  While logically correct, returning the shouldSearcher looses the desired boost.
-		//	return shouldSearcher, nil
 	} else if mustSearcher == nil && shouldSearcher == nil && mustNotSearcher != nil {
 		// if only mustNotSearcher, start with MatchAll
 		var err error
 		mustSearcher, err = searcher.NewMatchAllSearcher(i, 1, similarity.ConstantScorer(1), options)
 		if err != nil {
+			closeQuerySearchers(mustNotSearcher)
 			return nil, err
 		}
 	}
+	if options.Score == scoreNone && mustSearcher == nil && shouldSearcher != nil && mustNotSearcher == nil {
+		return shouldSearcher, nil
+	}
+	return searcher.NewBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher,
+		q.compositeScorer(mustSearcher, shouldSearcher), options)
+}
 
+func (q *BooleanQuery) compositeScorer(mustSearcher, shouldSearcher search.Searcher) search.CompositeScorer {
 	scorer := q.scorer
 	if scorer == nil {
 		compositeBoost := q.boost.Value()
@@ -262,7 +335,7 @@ func (q *BooleanQuery) Searcher(i search.Reader, options search.SearcherOptions)
 		scorer = similarity.NewCompositeSumScorerWithBoost(compositeBoost)
 	}
 
-	return searcher.NewBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher, scorer, options)
+	return scorer
 }
 
 func replaceMatchNoneWithNil(s search.Searcher) search.Searcher {
@@ -273,38 +346,17 @@ func replaceMatchNoneWithNil(s search.Searcher) search.Searcher {
 }
 
 func (q *BooleanQuery) Validate() error {
-	if len(q.musts) > 0 {
-		for _, mq := range q.musts {
-			if mq, ok := mq.(validatableQuery); ok {
-				err := mq.Validate()
-				if err != nil {
+	for _, clauses := range []querySlice{q.musts, q.shoulds, q.mustNots, q.filters} {
+		for _, clause := range clauses {
+			if child, ok := clause.(validatableQuery); ok {
+				if err := child.Validate(); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	if len(q.shoulds) > 0 {
-		for _, sq := range q.shoulds {
-			if sq, ok := sq.(validatableQuery); ok {
-				err := sq.Validate()
-				if err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if len(q.mustNots) > 0 {
-		for _, mnq := range q.mustNots {
-			if mnq, ok := mnq.(validatableQuery); ok {
-				err := mnq.Validate()
-				if err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if len(q.musts) == 0 && len(q.shoulds) == 0 && len(q.mustNots) == 0 {
-		return fmt.Errorf("boolean query must contain at least one must or should or not must clause")
+	if len(q.musts)+len(q.shoulds)+len(q.mustNots)+len(q.filters) == 0 {
+		return fmt.Errorf("boolean query must contain at least one must, should, must not, or filter clause")
 	}
 	return nil
 }
@@ -387,12 +439,13 @@ func (q *DateRangeQuery) Searcher(i search.Reader, options search.SearcherOption
 		field = options.DefaultSearchField
 	}
 
-	if q.scorer == nil {
-		q.scorer = similarity.ConstantScorer(1)
+	scorer := q.scorer
+	if scorer == nil {
+		scorer = similarity.ConstantScorer(1)
 	}
 
 	return searcher.NewNumericRangeSearcher(i, min, max, q.inclusiveStart, q.inclusiveEnd, field,
-		q.boost.Value(), q.scorer, similarity.NewCompositeSumScorer(), options)
+		q.boost.Value(), scorer, similarity.NewCompositeSumScorer(), options)
 }
 
 func (q *DateRangeQuery) parseEndpoints() (min, max float64, err error) {
@@ -571,8 +624,9 @@ func (q *GeoBoundingBoxQuery) Searcher(i search.Reader, options search.SearcherO
 		field = options.DefaultSearchField
 	}
 
-	if q.scorer == nil {
-		q.scorer = similarity.ConstantScorer(1)
+	scorer := q.scorer
+	if scorer == nil {
+		scorer = similarity.ConstantScorer(1)
 	}
 
 	if q.bottomRight[0] < q.topLeft[0] {
@@ -580,26 +634,30 @@ func (q *GeoBoundingBoxQuery) Searcher(i search.Reader, options search.SearcherO
 
 		leftSearcher, err := searcher.NewGeoBoundingBoxSearcher(i,
 			minLon, q.bottomRight[1], q.bottomRight[0], q.topLeft[1],
-			field, q.boost.Value(), q.scorer, similarity.NewCompositeSumScorer(),
+			field, q.boost.Value(), scorer, similarity.NewCompositeSumScorer(),
 			options, true, geoPrecisionStep)
 		if err != nil {
 			return nil, err
 		}
 		rightSearcher, err := searcher.NewGeoBoundingBoxSearcher(i,
 			q.topLeft[0], q.bottomRight[1], maxLon, q.topLeft[1],
-			field, q.boost.Value(), q.scorer, similarity.NewCompositeSumScorer(),
+			field, q.boost.Value(), scorer, similarity.NewCompositeSumScorer(),
 			options, true, geoPrecisionStep)
 		if err != nil {
 			_ = leftSearcher.Close()
 			return nil, err
 		}
 
-		return searcher.NewDisjunctionSearcher(i, []search.Searcher{leftSearcher, rightSearcher},
+		result, err := searcher.NewDisjunctionSearcher(i, []search.Searcher{leftSearcher, rightSearcher},
 			0, similarity.NewCompositeSumScorer(), options)
+		if err != nil {
+			closeQuerySearchers(leftSearcher, rightSearcher)
+		}
+		return result, err
 	}
 
 	return searcher.NewGeoBoundingBoxSearcher(i, q.topLeft[0], q.bottomRight[1], q.bottomRight[0], q.topLeft[1],
-		field, q.boost.Value(), q.scorer, similarity.NewCompositeSumScorer(),
+		field, q.boost.Value(), scorer, similarity.NewCompositeSumScorer(),
 		options, true, geoPrecisionStep)
 }
 
@@ -1225,11 +1283,12 @@ func (q *NumericRangeQuery) Searcher(i search.Reader, options search.SearcherOpt
 	if q.field == "" {
 		field = options.DefaultSearchField
 	}
-	if q.scorer == nil {
-		q.scorer = similarity.ConstantScorer(q.boost.Value())
+	scorer := q.scorer
+	if scorer == nil {
+		scorer = similarity.ConstantScorer(q.boost.Value())
 	}
 	return searcher.NewNumericRangeSearcher(i, q.min, q.max, q.inclusiveMin, q.inclusiveMax, field,
-		q.boost.Value(), q.scorer, similarity.NewCompositeSumScorer(), options)
+		q.boost.Value(), scorer, similarity.NewCompositeSumScorer(), options)
 }
 
 func (q *NumericRangeQuery) Validate() error {

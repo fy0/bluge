@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 )
 
 var (
@@ -198,6 +199,8 @@ type HybridHit struct {
 	HasNumber bool
 }
 
+// HybridSearch combines text and vector candidates. Shared queries and search hooks
+// may be called concurrently when both branches are present.
 func (r *Reader) HybridSearch(ctx context.Context, request *HybridSearchRequest) ([]HybridHit, error) {
 	if request == nil {
 		return nil, fmt.Errorf("%w: nil request", ErrHybridInvalidRequest)
@@ -209,28 +212,73 @@ func (r *Reader) HybridSearch(ctx context.Context, request *HybridSearchRequest)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	text, err := r.hybridTextCandidates(ctx, normalized)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var text, vector map[Identifier]hybridCandidate
+	switch {
+	case normalized.TextQuery == nil:
+		vector, err = r.hybridVectorCandidates(ctx, normalized)
+		text = make(map[Identifier]hybridCandidate, len(vector))
+	case normalized.Vector == nil:
+		text, err = r.hybridTextCandidates(ctx, normalized)
+	default:
+		text, vector, err = r.parallelHybridCandidates(ctx, normalized)
+	}
 	if err != nil {
 		return nil, err
 	}
-	vector, err := r.hybridVectorCandidates(ctx, normalized)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return fuseHybridCandidates(normalized, text, vector), nil
 }
 
+func (r *Reader) parallelHybridCandidates(ctx context.Context, request HybridSearchRequest) (
+	text, vector map[Identifier]hybridCandidate, err error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wait sync.WaitGroup
+	var firstError sync.Once
+	fail := func(branchErr error) {
+		if branchErr != nil {
+			firstError.Do(func() {
+				err = branchErr
+				cancel()
+			})
+		}
+	}
+	wait.Add(2)
+	go func() {
+		defer wait.Done()
+		var branchErr error
+		text, branchErr = r.hybridTextCandidates(runCtx, request)
+		fail(branchErr)
+	}()
+	go func() {
+		defer wait.Done()
+		var branchErr error
+		vector, branchErr = r.hybridVectorCandidates(runCtx, request)
+		fail(branchErr)
+	}()
+	wait.Wait()
+	return text, vector, err
+}
+
 func (r *Reader) hybridTextCandidates(ctx context.Context,
 	request HybridSearchRequest) (map[Identifier]hybridCandidate, error) {
-	candidates := make(map[Identifier]hybridCandidate)
-	if request.TextQuery == nil {
-		return candidates, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	candidates := make(map[Identifier]hybridCandidate)
 	count := request.TextCandidates
 	if count == 0 {
 		count = hybridDefaultCandidates(request.K)
 	}
-	query := combineHybridQueries(request.TextQuery, request.Filter)
+	query := request.TextQuery
+	if request.Filter != nil {
+		query = NewBooleanQuery().AddMust(query).AddFilter(request.Filter)
+	}
 	iterator, err := r.Search(ctx, NewTopNSearch(count, query))
 	if err != nil {
 		return nil, err
@@ -263,12 +311,12 @@ func (r *Reader) hybridTextCandidates(ctx context.Context,
 
 func (r *Reader) hybridVectorCandidates(ctx context.Context,
 	request HybridSearchRequest) (map[Identifier]hybridCandidate, error) {
-	candidates := make(map[Identifier]hybridCandidate)
-	if request.Vector == nil {
-		return candidates, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	candidates := make(map[Identifier]hybridCandidate)
 	vector := *request.Vector
-	vector.Filter = combineHybridQueries(vector.Filter, request.Filter)
+	vector.Filter = combineHybridFilters(vector.Filter, request.Filter)
 	count := request.VectorCandidates
 	if count == 0 {
 		count = vector.Candidates
@@ -359,14 +407,14 @@ func hybridDefaultCandidates(k int) int {
 	return count
 }
 
-func combineHybridQueries(first, second Query) Query {
+func combineHybridFilters(first, second Query) Query {
 	if first == nil {
 		return second
 	}
 	if second == nil {
 		return first
 	}
-	return NewBooleanQuery().AddMust(first, second)
+	return NewBooleanQuery().AddFilter(first, second)
 }
 
 func normalizeHybridScores(candidates map[Identifier]hybridCandidate,

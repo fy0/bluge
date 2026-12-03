@@ -53,8 +53,11 @@ func newDisjunctionSearcher(indexReader search.Reader,
 	// and the requested min is simple
 	if len(qsearchers) > 1 && min <= 1 &&
 		optionsDisjunctionOptimizable(options) {
-		rv, err := optimizeCompositeSearcher("disjunction:unadorned",
+		rv, err := optimizeCompositeSearcher(disjunctionUnadorned,
 			indexReader, qsearchers, options)
+		if rv != nil {
+			rv.(*TermSearcher).min = min
+		}
 		if err != nil || rv != nil {
 			return rv, err
 		}
@@ -68,7 +71,11 @@ func newDisjunctionSearcher(indexReader search.Reader,
 		limit)
 }
 
-const optionScoringNone = "none"
+const (
+	optionScoringNone    = "none"
+	disjunctionUnadorned = "disjunction:unadorned"
+	conjunctionUnadorned = "conjunction:unadorned"
+)
 
 func optimizeCompositeSearcher(optimizationKind string,
 	indexReader search.Reader, qsearchers []search.Searcher,
@@ -96,8 +103,17 @@ func optimizeCompositeSearcher(optimizationKind string,
 		return nil, err
 	}
 
+	closeSearchers(qsearchers)
 	return newTermSearcherFromReader(indexReader, optimized,
 		[]byte(optimizationKind), "*", 1.0, similarity.ConstantScorer(1), options)
+}
+
+func closeSearchers(searchers []search.Searcher) {
+	for _, child := range searchers {
+		if child != nil {
+			_ = child.Close()
+		}
+	}
 }
 
 func tooManyClauses(count int) bool {

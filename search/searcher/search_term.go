@@ -29,6 +29,7 @@ type TermSearcher struct {
 	scorer      search.Scorer
 	rawScorer   rawNormScorer
 	queryTerm   string
+	min         int
 }
 
 type rawNormScorer interface {
@@ -74,9 +75,12 @@ func (t *termStatsWrapper) DocumentFrequency() uint64 {
 
 func newTermSearcherFromReader(indexReader search.Reader, reader segment.PostingsIterator,
 	term []byte, field string, boost float64, scorer search.Scorer, options search.SearcherOptions) (*TermSearcher, error) {
-	if scorer == nil {
+	if options.Score == optionScoringNone {
+		scorer = nil
+	} else if scorer == nil {
 		collStats, err := indexReader.CollectionStats(field)
 		if err != nil {
+			_ = reader.Close()
 			return nil, err
 		}
 		scorer = options.SimilarityForField(field).Scorer(boost, collStats, &termStatsWrapper{docFreq: reader.Count()})
@@ -157,7 +161,7 @@ func (s *TermSearcher) Close() error {
 }
 
 func (s *TermSearcher) Min() int {
-	return 0
+	return s.min
 }
 
 func (s *TermSearcher) DocumentMatchPoolSize() int {
@@ -258,11 +262,13 @@ func (s *TermSearcher) buildDocumentMatch(ctx *search.Context, termMatch segment
 	rv.SetReader(s.indexReader)
 	rv.Number = termMatch.Number()
 
-	if s.options.Explain {
-		rv.Explanation = s.scorer.Explain(termMatch.Frequency(), termMatch.Norm())
-		rv.Score = rv.Explanation.Value
-	} else {
-		rv.Score = s.scorePosting(termMatch)
+	if s.options.Score != optionScoringNone {
+		if s.options.Explain {
+			rv.Explanation = s.scorer.Explain(termMatch.Frequency(), termMatch.Norm())
+			rv.Score = rv.Explanation.Value
+		} else {
+			rv.Score = s.scorePosting(termMatch)
+		}
 	}
 
 	if s.options.IncludeTermVectors {

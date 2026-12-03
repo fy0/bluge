@@ -28,6 +28,7 @@ type BooleanSearcher struct {
 	currShould      *search.DocumentMatch
 	currMustNot     *search.DocumentMatch
 	currentMatch    *search.DocumentMatch
+	matchPool       *search.DocumentMatchPool
 	scorer          search.CompositeScorer
 	matches         []*search.DocumentMatch
 	initialized     bool
@@ -39,7 +40,7 @@ func (s *BooleanSearcher) RawTopN(ctx context.Context, searchContext *search.Con
 	size int) (search.RawTopNResult, bool, error) {
 	var result search.RawTopNResult
 	if s.mustSearcher != nil || s.mustNotSearcher != nil || s.shouldSearcher == nil ||
-		s.options.Explain || s.options.IncludeTermVectors || s.options.Score == "none" {
+		s.options.Explain || s.options.IncludeTermVectors || s.options.Score == optionScoringNone {
 		return result, false, nil
 	}
 	composite, ok := s.scorer.(rawCompositeScorer)
@@ -65,6 +66,12 @@ func (s *BooleanSearcher) RawTopN(ctx context.Context, searchContext *search.Con
 
 func NewBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher search.Searcher,
 	scorer search.CompositeScorer, options search.SearcherOptions) (*BooleanSearcher, error) {
+	normalizeQuery([]search.Searcher{mustSearcher, shouldSearcher})
+	return newBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher, scorer, options), nil
+}
+
+func newBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher search.Searcher,
+	scorer search.CompositeScorer, options search.SearcherOptions) *BooleanSearcher {
 	// build our searcher
 	rv := BooleanSearcher{
 		mustSearcher:    mustSearcher,
@@ -74,8 +81,7 @@ func NewBooleanSearcher(mustSearcher, shouldSearcher, mustNotSearcher search.Sea
 		matches:         make([]*search.DocumentMatch, 2),
 		options:         options,
 	}
-	normalizeQuery([]search.Searcher{mustSearcher, shouldSearcher})
-	return &rv, nil
+	return &rv
 }
 
 func (s *BooleanSearcher) scoringSearchers() []search.Searcher {
@@ -115,6 +121,7 @@ func (s *BooleanSearcher) Size() int {
 }
 
 func (s *BooleanSearcher) initSearchers(ctx *search.Context) error {
+	s.matchPool = ctx.DocumentMatchPool
 	var err error
 	// get all searchers pointing at their first match
 	if s.mustSearcher != nil {
@@ -168,6 +175,7 @@ func (s *BooleanSearcher) advanceNextMust(ctx *search.Context, skipReturn *searc
 		}
 		s.currMust, err = s.mustSearcher.Next(ctx)
 		if err != nil {
+			ctx.DocumentMatchPool.Put(skipReturn)
 			return err
 		}
 	} else {
@@ -176,6 +184,7 @@ func (s *BooleanSearcher) advanceNextMust(ctx *search.Context, skipReturn *searc
 		}
 		s.currShould, err = s.shouldSearcher.Next(ctx)
 		if err != nil {
+			ctx.DocumentMatchPool.Put(skipReturn)
 			return err
 		}
 	}
@@ -362,7 +371,7 @@ func (s *BooleanSearcher) advanceIfTrailing(ctx *search.Context, number uint64) 
 		}
 	}
 
-	if s.shouldSearcher != nil {
+	if s.shouldSearcher != nil && (s.currShould == nil || s.currShould.Number < number) {
 		if s.currShould != nil {
 			ctx.DocumentMatchPool.Put(s.currShould)
 		}
@@ -410,6 +419,12 @@ func (s *BooleanSearcher) Count() uint64 {
 }
 
 func (s *BooleanSearcher) Close() error {
+	if s.matchPool != nil {
+		s.matchPool.Put(s.currMust)
+		s.matchPool.Put(s.currShould)
+		s.matchPool.Put(s.currMustNot)
+		s.currMust, s.currShould, s.currMustNot, s.currentMatch = nil, nil, nil, nil
+	}
 	var err0, err1, err2 error
 	if s.mustSearcher != nil {
 		err0 = s.mustSearcher.Close()

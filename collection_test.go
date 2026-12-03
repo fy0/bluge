@@ -200,7 +200,11 @@ func TestCollectionHybridSearchUsesSelectedSpace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := collection.UpsertVectors(spec.ID, []VectorRecord{{ID: revs[0].ID, Revision: revs[0].Revision, Vector: []float32{1, 0}}, {ID: revs[1].ID, Revision: revs[1].Revision, Vector: []float32{0, 1}}}); err != nil {
+	vectors := []VectorRecord{
+		{ID: revs[0].ID, Revision: revs[0].Revision, Vector: []float32{1, 0}},
+		{ID: revs[1].ID, Revision: revs[1].Revision, Vector: []float32{0, 1}},
+	}
+	if err := collection.UpsertVectors(spec.ID, vectors); err != nil {
 		t.Fatal(err)
 	}
 	r, err := collection.Reader()
@@ -209,13 +213,17 @@ func TestCollectionHybridSearchUsesSelectedSpace(t *testing.T) {
 	}
 	defer r.Close()
 	textQuery := NewMatchQuery("apple").SetField("body")
-	hits, err := r.HybridSearch(context.Background(), spec.ID, NewHybridSearchRequest(textQuery, NewVectorSearchRequest(spec.Field, []float32{0, 1})).SetK(2).SetFusion(HybridFusionRRF))
+	request := NewHybridSearchRequest(textQuery, NewVectorSearchRequest(spec.Field, []float32{0, 1})).SetK(2).SetFusion(HybridFusionRRF)
+	hits, err := r.HybridSearch(context.Background(), spec.ID, request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(hits) != 2 || hits[0].ID != "red" || hits[0].VectorRank == 0 || hits[1].VectorRank == 0 {
 		t.Fatalf("unexpected hybrid results: %+v", hits)
 	}
+	testHybridConcurrentFilter(t, func(ctx context.Context, request *HybridSearchRequest) ([]HybridHit, error) {
+		return r.HybridSearch(ctx, spec.ID, request)
+	}, spec.Field)
 }
 
 func TestCollectionUSearchStorage(t *testing.T) {
