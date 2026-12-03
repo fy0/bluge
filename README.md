@@ -32,7 +32,9 @@ the indexing and search hot paths.
 |---|---|---|
 | Text search | `Writer` / `Reader` | Pure-Go BM25 indexing and search; no native library required. |
 | Vector search and independent embedding models | `Collection` | One shared BM25 corpus with named vector spaces, independent publication, and a choice of `usearch` (HNSW) or `flat` (exact search). |
-| Single-directory chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; `WithFlatThreshold` enables exact search for small segments. |
+| Single-directory chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; `WithFlatThreshold` enables exact search (`f32`/`sq8`) for small segments. |
+
+For practical backend (`Flat` vs `Embedded USearch` vs `Collection`) and quantization (`SQ8`, `I8` with $L_\infty$ Cosine bypass, `BF16`/`F16`, `B1 + SQ8 Rescore`) selection guidelines with benchmarks, see [ADR-001: Vector Storage & Quantization Selection Guide](docs/adr-001-vector-storage-and-quantization.md).
 
 ### Performance Comparison
 

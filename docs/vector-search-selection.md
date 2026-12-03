@@ -1,6 +1,10 @@
 # Bluge 向量搜索技术选型
 
-日期：2026-08-10
+日期：2026-08-10（历史架构初选记录）
+
+> **v0.10.0 最新选型更新（2026-12-03）**：本文记录的是早期引入 USearch 时的背景调研（当时仍存在旧版 sidecar backend 且仅开放 `f32`）。自 **Bluge v0.10.0** 起，旧 sidecar backend 已移除，向量存储已统一收敛为只读 mmap 零堆的 **`EmbeddedUSearchVectorBackend`**（含段内纯 Go `Flat F32/SQ8` 与 `WithFlatThreshold` 自动切换）与 **`Collection v5`**（支持 `flat`/`usearch`、流式分块与两阶段 `B1 + SQ8 Rescore`），同时全面开放 `f32`/`bf16`/`f16`/`i8`（内置 Cosine $L_\infty$ 量化旁路）/`e5m2`/`b1`/`sq8` 量化档位。
+>
+> **最新的 USearch vs Flat 与量化档位工程选型指南、实测矩阵与一句话口诀，请直接查阅 [ADR-001: 向量存储架构与量化选型决策](adr-001-vector-storage-and-quantization.md#4-工程选型指南usearch-vs-flat-与量化档位决策给用户与下游集成方)。**
 
 ## 结论
 
