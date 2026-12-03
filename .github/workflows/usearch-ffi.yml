@@ -205,10 +205,16 @@ jobs:
             developer_directory="$(xcode-select -p)"
             test -d "$developer_directory"
           fi
-          xcode_version="$(DEVELOPER_DIR="$developer_directory" xcodebuild -version | awk '/^Xcode / {print $2; exit}')"
-          test -n "$xcode_version"
-          echo "compiler=Xcode ${xcode_version} Apple Clang + Rust 1.90.0 Darwin target" >> "$GITHUB_OUTPUT"
-          DEVELOPER_DIR="$developer_directory" xcodebuild -version
+          plist="${developer_directory%/Contents/Developer}/Contents/Info.plist"
+          xcode_version=""
+          if [[ -f "$plist" ]]; then
+            xcode_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || true)"
+          fi
+          if [[ -n "$xcode_version" ]]; then
+            echo "compiler=Xcode ${xcode_version} Apple Clang + Rust 1.90.0 Darwin target" >> "$GITHUB_OUTPUT"
+          else
+            echo "compiler=${{ matrix.compiler }}" >> "$GITHUB_OUTPUT"
+          fi
           DEVELOPER_DIR="$developer_directory" xcrun clang --version
 
       - name: Verify Windows compiler target

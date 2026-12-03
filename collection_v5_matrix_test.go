@@ -142,10 +142,13 @@ func collectionV5CheckParts(t *testing.T, parts []collectionPartRef, format stri
 	t.Helper()
 	if len(parts) != len(counts) {
 		t.Fatalf("parts = %v, want counts %v", parts, counts)
+		return
 	}
-	for pos, part := range parts {
-		if part.Format != format || part.Count != counts[pos] {
-			t.Fatalf("part %d = %+v, want %s with %d vectors", pos, part, format, counts[pos])
+	for pos := 0; pos < len(parts) && pos < len(counts); pos++ {
+		part := parts[pos]
+		want := counts[pos]
+		if part.Format != format || part.Count != want {
+			t.Fatalf("part %d = %+v, want %s with %d vectors", pos, part, format, want)
 		}
 	}
 }
