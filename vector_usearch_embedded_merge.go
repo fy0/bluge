@@ -39,6 +39,10 @@ func (b *EmbeddedUSearchVectorBackend) MergeVectorPayload(field string,
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
+	if !validUSearchQuantizationForSimilarity(options.Quantization, VectorSimilarity(plan.similarity)) {
+		return segment.VectorPayload{}, fmt.Errorf(
+			"usearch quantization %q does not support similarity %q", options.Quantization, plan.similarity)
+	}
 	baseIdx := plan.incrementalBase(options)
 	if baseIdx >= 0 {
 		base := plan.inputs[baseIdx]

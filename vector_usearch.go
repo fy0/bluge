@@ -28,6 +28,8 @@ const (
 	VectorQuantizationF16  VectorQuantization = "f16"
 	VectorQuantizationBF16 VectorQuantization = "bf16"
 	VectorQuantizationI8   VectorQuantization = "i8"
+	VectorQuantizationE5M2 VectorQuantization = "e5m2"
+	VectorQuantizationB1   VectorQuantization = "b1"
 )
 
 // USearchVectorOptions controls HNSW construction.
@@ -201,9 +203,18 @@ func usearchQuantization(quantization VectorQuantization) uint32 {
 		return 3
 	case VectorQuantizationI8:
 		return 4
+	case VectorQuantizationE5M2:
+		return 5
+	case VectorQuantizationB1:
+		return 6
 	default:
 		return 0
 	}
+}
+
+func validUSearchQuantizationForSimilarity(quantization VectorQuantization, similarity VectorSimilarity) bool {
+	return usearchQuantization(quantization) != 0 && validVectorSimilarity(similarity) &&
+		(quantization != VectorQuantizationB1 || similarity == VectorCosine)
 }
 
 func searchUSearch(api usearchNativeAPI, handle unsafe.Pointer, query []float32, count int,

@@ -109,12 +109,15 @@ func (b *EmbeddedUSearchVectorBackend) buildEmbeddedHNSWPayload(field string,
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
+	dimensions := len(records[0].Values)
+	similarity := VectorSimilarity(records[0].Similarity)
+	if !validUSearchQuantizationForSimilarity(options.Quantization, similarity) {
+		return segment.VectorPayload{}, fmt.Errorf("usearch quantization %q does not support similarity %q", options.Quantization, similarity)
+	}
 	api, err := loadUSearchAPI(b.libraryPath)
 	if err != nil {
 		return segment.VectorPayload{}, err
 	}
-	dimensions := len(records[0].Values)
-	similarity := VectorSimilarity(records[0].Similarity)
 	handle := api.create(uintptr(dimensions), usearchMetric(similarity), usearchQuantization(options.Quantization),
 		uintptr(options.Connectivity), uintptr(options.ExpansionAdd), uintptr(options.ExpansionSearch))
 	if handle == nil {

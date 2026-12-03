@@ -483,6 +483,8 @@ func TestCollectionDeltaConfigValidation(t *testing.T) {
 		{ID: "bad-storage", Dims: 2, Storage: "other"},
 		{ID: "flat-quantized", Dims: 2, Storage: vectorBackendFlatName, Quantization: VectorQuantizationF32},
 		{ID: "bad-quantization", Dims: 2, Quantization: "other"},
+		{ID: "b1-l2", Dims: 2, Similarity: VectorL2, Quantization: VectorQuantizationB1},
+		{ID: "b1-dot", Dims: 2, Similarity: VectorDot, Quantization: VectorQuantizationB1},
 		{ID: "negative-segment-size", Dims: 2, SegmentMaxVectors: -1},
 		{ID: "negative-flat-threshold", Dims: 2, FlatThreshold: -1},
 		{ID: "flat-threshold", Dims: 2, Storage: vectorBackendFlatName, FlatThreshold: 2},

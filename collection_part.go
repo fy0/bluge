@@ -162,6 +162,7 @@ func validateCollectionPartHeader(data []byte, space collectionSpace, ref collec
 func collectionNativeMergeHeaderMatches(data []byte, spec VectorSpaceSpec) bool {
 	for _, quantization := range [...]VectorQuantization{
 		VectorQuantizationF32, VectorQuantizationF16, VectorQuantizationBF16, VectorQuantizationI8,
+		VectorQuantizationE5M2, VectorQuantizationB1,
 	} {
 		if usearchPayloadHeaderMatches(data, spec.Dims, spec.Similarity, quantization) {
 			return true

@@ -64,6 +64,9 @@ func usearchPayloadHeader(data []byte) []byte {
 
 func usearchDenseHeaderMatches(head []byte, dimensions int, similarity VectorSimilarity, quantization VectorQuantization) bool {
 	metric := serializedUSearchMetric(similarity)
+	if quantization == VectorQuantizationB1 && similarity == VectorCosine {
+		metric = 'b'
+	}
 	scalar := serializedUSearchScalar(quantization)
 	return head != nil && string(head[:7]) == vectorBackendUSearchName && metric != 0 && head[13] == metric &&
 		scalar != 0 && head[14] == scalar &&
@@ -102,6 +105,10 @@ func serializedUSearchScalar(quantization VectorQuantization) byte {
 		return 4
 	case VectorQuantizationI8:
 		return 23
+	case VectorQuantizationE5M2:
+		return 5
+	case VectorQuantizationB1:
+		return 1
 	default:
 		return 0
 	}

@@ -371,6 +371,27 @@ func phase1TestMixedSnapshot(t *testing.T, backend *EmbeddedUSearchVectorBackend
 		[]VectorHit{phase1NumberedHit(1, -1), phase1NumberedHit(5, -9)})
 }
 
+func TestEmbeddedB1RejectsNonCosine(t *testing.T) {
+	backend := NewEmbeddedUSearchVectorBackend().WithOptions(USearchVectorOptions{Quantization: VectorQuantizationB1}).
+		WithLibraryPath(filepath.Join(t.TempDir(), "missing"))
+	for _, similarity := range []VectorSimilarity{VectorL2, VectorDot} {
+		t.Run(string(similarity), func(t *testing.T) {
+			records := []segment.VectorRecord{{Similarity: string(similarity), Values: []float32{1, -1}}}
+			want := fmt.Sprintf("usearch quantization %q does not support similarity %q", VectorQuantizationB1, similarity)
+			if _, err := backend.BuildVectorPayload(phase1VectorField, records); err == nil || err.Error() != want {
+				t.Fatalf("build error = %v, want %q", err, want)
+			}
+			flat, err := backend.WithFlatThreshold(2).BuildVectorPayload(phase1VectorField, records)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = backend.MergeVectorPayload(phase1VectorField, []segment.VectorMergeInput{phase1Input(flat, 0)}); err == nil || err.Error() != want {
+				t.Fatalf("merge error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
 func TestEmbeddedPhase1SerializedOptions(t *testing.T) {
 	backend := NewEmbeddedUSearchVectorBackend().WithLibraryPath(embeddedTestLibrary(t))
 	payload := phase1Build(t, backend, 1, 12, 8)
@@ -378,7 +399,7 @@ func TestEmbeddedPhase1SerializedOptions(t *testing.T) {
 	if !usearchPayloadMatchesOptions(payload.Data, 8, VectorL2, options) {
 		t.Fatal("serialized F32 options did not match")
 	}
-	for _, quant := range []VectorQuantization{VectorQuantizationBF16, VectorQuantizationF16, VectorQuantizationI8} {
+	for _, quant := range []VectorQuantization{VectorQuantizationBF16, VectorQuantizationF16, VectorQuantizationI8, VectorQuantizationE5M2} {
 		changed := options
 		changed.Quantization = quant
 		if usearchPayloadMatchesOptions(payload.Data, 8, VectorL2, changed) {

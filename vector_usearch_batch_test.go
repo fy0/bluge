@@ -151,16 +151,22 @@ func TestUSearchQuantizationOptions(t *testing.T) {
 	for _, test := range []struct {
 		input, want VectorQuantization
 		code        uint32
+		scalar      byte
 	}{
-		{"", VectorQuantizationF32, 1},
-		{VectorQuantizationF32, VectorQuantizationF32, 1},
-		{VectorQuantizationF16, VectorQuantizationF16, 2},
-		{VectorQuantizationBF16, VectorQuantizationBF16, 3},
-		{VectorQuantizationI8, VectorQuantizationI8, 4},
+		{"", VectorQuantizationF32, 1, 11},
+		{VectorQuantizationF32, VectorQuantizationF32, 1, 11},
+		{VectorQuantizationF16, VectorQuantizationF16, 2, 12},
+		{VectorQuantizationBF16, VectorQuantizationBF16, 3, 4},
+		{VectorQuantizationI8, VectorQuantizationI8, 4, 23},
+		{VectorQuantizationE5M2, VectorQuantizationE5M2, 5, 5},
+		{VectorQuantizationB1, VectorQuantizationB1, 6, 1},
 	} {
 		options, err := (USearchVectorOptions{Quantization: test.input}).normalized()
 		if err != nil || options.Quantization != test.want || usearchQuantization(options.Quantization) != test.code {
 			t.Errorf("quantization %q: got %q (%v), want %q (code %d)", test.input, options.Quantization, err, test.want, test.code)
+		}
+		if scalar := serializedUSearchScalar(options.Quantization); scalar != test.scalar {
+			t.Errorf("quantization %q: serialized scalar %d, want %d", test.input, scalar, test.scalar)
 		}
 	}
 	if _, err := (USearchVectorOptions{Quantization: "int4"}).normalized(); err == nil {

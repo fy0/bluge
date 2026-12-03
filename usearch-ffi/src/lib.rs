@@ -5,7 +5,7 @@ use std::slice;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind, ffi::Matches};
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind, VectorType, b1x8, ffi::Matches};
 
 #[cfg(test)]
 mod tests {
@@ -19,6 +19,62 @@ mod tests {
         bytes
     }
 
+    fn search(
+        handle: *mut IndexHandle,
+        query: &[f32],
+        count: usize,
+        filter: SearchFilter,
+    ) -> (Vec<u64>, Vec<f32>) {
+        let mut keys = vec![0; count];
+        let mut distances = vec![0.0; count];
+        let mut found = 0;
+        let status = unsafe {
+            match filter {
+                SearchFilter::None => bluge_usearch_index_search(
+                    handle,
+                    query.as_ptr(),
+                    query.len(),
+                    count,
+                    keys.as_mut_ptr(),
+                    distances.as_mut_ptr(),
+                    &mut found,
+                ),
+                SearchFilter::Allowed(filter_keys, len)
+                | SearchFilter::Excluded(filter_keys, len) => {
+                    let search = if matches!(filter, SearchFilter::Allowed(..)) {
+                        bluge_usearch_index_search_filtered
+                    } else {
+                        bluge_usearch_index_search_excluded
+                    };
+                    search(
+                        handle,
+                        query.as_ptr(),
+                        query.len(),
+                        count,
+                        filter_keys,
+                        len,
+                        keys.as_mut_ptr(),
+                        distances.as_mut_ptr(),
+                        &mut found,
+                    )
+                }
+            }
+        };
+        assert_eq!(status, 0);
+        keys.truncate(found);
+        distances.truncate(found);
+        (keys, distances)
+    }
+
+    fn get(handle: *mut IndexHandle, key: u64, dims: usize) -> Vec<f32> {
+        let mut output = vec![0.0; dims];
+        let mut found = 0;
+        let status =
+            unsafe { bluge_usearch_index_get(handle, key, output.as_mut_ptr(), dims, &mut found) };
+        assert_eq!((status, found), (0, 1));
+        output
+    }
+
     #[test]
     fn native_quantization_reduces_serialized_size() {
         let dimensions = 512;
@@ -29,6 +85,8 @@ mod tests {
             QUANTIZATION_F16,
             QUANTIZATION_BF16,
             QUANTIZATION_I8,
+            QUANTIZATION_E5M2,
+            QUANTIZATION_B1,
         ] {
             let handle =
                 bluge_usearch_index_create(dimensions, METRIC_COSINE, quantization, 16, 128, 64);
@@ -50,7 +108,7 @@ mod tests {
             }
             let mut query = vec![0.0f32; dimensions];
             query[3] = 1.0;
-            assert_eq!(index.search(&query, 1).unwrap().keys, [4]);
+            assert_eq!(search(handle, &query, 1, SearchFilter::None).0, [4]);
             let bytes = serialized_index(handle);
             if quantization == QUANTIZATION_F32 {
                 f32_size = bytes.len();
@@ -61,6 +119,234 @@ mod tests {
                 );
             }
             unsafe { bluge_usearch_index_destroy(handle) };
+        }
+    }
+
+    #[test]
+    fn cosine_i8_linf_high_dim_recall_and_roundtrip() {
+        let dims = 1024;
+        let count = 256;
+        let unit_vector = |cluster: usize, blocks: usize| {
+            let mut values: Vec<f32> = (0..dims)
+                .map(|position| {
+                    let sign = if (cluster & (position / 2 % 8)).count_ones() % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let base = if position % 32 < 16 { 0.9 } else { 1.1 };
+                    let offset = if position < blocks * 32 {
+                        if position % 2 == 0 { 0.065 } else { -0.065 }
+                    } else {
+                        0.0
+                    };
+                    sign * (base + offset)
+                })
+                .collect();
+            let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
+            values.iter_mut().for_each(|value| *value /= norm);
+            values
+        };
+        let vectors: Vec<f32> = (0..count)
+            .flat_map(|row| unit_vector(row / 32, row % 32 + 1))
+            .collect();
+        let keys: Vec<u64> = (1..=count as u64).collect();
+        let create = || {
+            let handle =
+                bluge_usearch_index_create(dims, METRIC_COSINE, QUANTIZATION_I8, 16, count, count);
+            assert!(!handle.is_null());
+            assert_eq!(bluge_usearch_index_reserve(handle, count), 0);
+            handle
+        };
+        let writer = create();
+        assert_eq!(
+            unsafe {
+                bluge_usearch_index_add_batch(writer, keys.as_ptr(), vectors.as_ptr(), count, dims)
+            },
+            0
+        );
+        let bytes = serialized_index(writer);
+        let view = unsafe { bluge_usearch_index_view_buffer(bytes.as_ptr(), bytes.len()) };
+        assert!(!view.is_null());
+        let rebuilt = create();
+        for &key in &keys {
+            let values = get(view, key, dims);
+            assert_eq!(
+                bluge_usearch_index_add(rebuilt, key, values.as_ptr(), dims),
+                0
+            );
+            assert_eq!(get(rebuilt, key, dims), values);
+        }
+        for cluster in 0..8 {
+            for blocks in [0, 32] {
+                let query = unit_vector(cluster, blocks);
+                let mut exact: Vec<_> = keys
+                    .iter()
+                    .copied()
+                    .zip(vectors.chunks_exact(dims))
+                    .map(|(key, row)| {
+                        (
+                            key,
+                            query
+                                .iter()
+                                .zip(row)
+                                .map(|(left, right)| left * right)
+                                .sum::<f32>(),
+                        )
+                    })
+                    .collect();
+                exact.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
+                let before = search(writer, &query, 10, SearchFilter::None);
+                let recall = before
+                    .0
+                    .iter()
+                    .filter(|&&key| exact[..10].iter().any(|hit| hit.0 == key))
+                    .count();
+                assert!(
+                    recall >= 9,
+                    "cluster {cluster}, blocks {blocks}: recall {recall}/10"
+                );
+                assert_eq!(search(view, &query, 10, SearchFilter::None), before);
+                assert_eq!(search(rebuilt, &query, 10, SearchFilter::None), before);
+            }
+        }
+        for handle in [rebuilt, view, writer] {
+            unsafe { bluge_usearch_index_destroy(handle) };
+        }
+    }
+
+    #[test]
+    fn b1_cosine_lifecycle_and_validation() {
+        for (dims, metric) in [(256, METRIC_L2), (256, METRIC_DOT), (0, METRIC_COSINE)] {
+            assert!(
+                bluge_usearch_index_create(dims, metric, QUANTIZATION_B1, 16, 128, 64).is_null()
+            );
+        }
+        for dims in [256, 13] {
+            let create = || {
+                let handle =
+                    bluge_usearch_index_create(dims, METRIC_COSINE, QUANTIZATION_B1, 16, 128, 64);
+                assert!(!handle.is_null());
+                assert_eq!(bluge_usearch_index_reserve(handle, 4), 0);
+                handle
+            };
+            let writer = create();
+            let query: Vec<f32> = (0..dims)
+                .map(|position| if position % 3 == 0 { 2.0 } else { -2.0 })
+                .collect();
+            let keys = [1, 2, 3, 4];
+            let flipped = [0, 1, dims / 2, dims];
+            let mut rows = Vec::new();
+            for width in flipped {
+                rows.extend(query.iter().enumerate().map(|(position, &value)| {
+                    if position < width { -value } else { value }
+                }));
+            }
+            assert_eq!(
+                bluge_usearch_index_add(writer, keys[0], query.as_ptr(), dims),
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    bluge_usearch_index_add_batch(
+                        writer,
+                        keys[1..].as_ptr(),
+                        rows[dims..].as_ptr(),
+                        3,
+                        dims,
+                    )
+                },
+                0
+            );
+            assert_ne!(
+                bluge_usearch_index_add(writer, 5, query.as_ptr(), dims - 1),
+                0
+            );
+            let mut invalid = query.clone();
+            invalid[0] = f32::NAN;
+            assert_ne!(
+                bluge_usearch_index_add(writer, 5, invalid.as_ptr(), dims),
+                0
+            );
+            let index = &handle_ref(writer).unwrap().index;
+            assert!(
+                SearchFilter::None
+                    .search(index, &query[..dims - 1], 4)
+                    .is_err()
+            );
+            assert!(SearchFilter::None.search(index, &invalid, 4).is_err());
+            let bytes = serialized_index(writer);
+            let view = unsafe { bluge_usearch_index_view_buffer(bytes.as_ptr(), bytes.len()) };
+            assert!(!view.is_null());
+            let rebuilt = create();
+            for (&key, row) in keys.iter().zip(rows.chunks_exact(dims)) {
+                let expected: Vec<f32> = row
+                    .iter()
+                    .map(|&value| if value > 0.0 { 1.0 } else { 0.0 })
+                    .collect();
+                let unpacked = get(view, key, dims);
+                assert_eq!(unpacked, expected);
+                assert_eq!(
+                    bluge_usearch_index_add(rebuilt, key, unpacked.as_ptr(), dims),
+                    0
+                );
+                assert_eq!(get(rebuilt, key, dims), expected);
+            }
+            let before = search(writer, &query, 4, SearchFilter::None);
+            assert_eq!(before.0, keys);
+            assert!(before.1.windows(2).all(|pair| pair[0] < pair[1]));
+            for (&distance, bits) in before.1.iter().zip(flipped) {
+                let expected = 1.0 - (std::f32::consts::PI * bits as f32 / dims as f32).cos();
+                assert!((0.0..=2.0).contains(&distance));
+                assert!((distance - expected).abs() < 1e-6);
+            }
+            let selected = [2, 4];
+            for handle in [writer, view, rebuilt] {
+                assert_eq!(search(handle, &query, 4, SearchFilter::None), before);
+                assert_eq!(
+                    search(
+                        handle,
+                        &query,
+                        4,
+                        SearchFilter::Allowed(selected.as_ptr(), selected.len())
+                    ),
+                    (selected.to_vec(), vec![before.1[1], before.1[3]])
+                );
+                assert_eq!(
+                    search(
+                        handle,
+                        &query,
+                        4,
+                        SearchFilter::Excluded(selected.as_ptr(), selected.len())
+                    ),
+                    (vec![1, 3], vec![before.1[0], before.1[2]])
+                );
+                unsafe { bluge_usearch_index_destroy(handle) };
+            }
+        }
+    }
+
+    #[test]
+    fn e5m2_roundtrip() {
+        let values = [0.5, -0.25, 2.0, 0.0];
+        let writer =
+            bluge_usearch_index_create(values.len(), METRIC_L2, QUANTIZATION_E5M2, 16, 128, 64);
+        assert!(!writer.is_null());
+        assert_eq!(bluge_usearch_index_reserve(writer, 1), 0);
+        assert_eq!(
+            bluge_usearch_index_add(writer, 7, values.as_ptr(), values.len()),
+            0
+        );
+        let before = search(writer, &values, 1, SearchFilter::None);
+        assert_eq!(before, (vec![7], vec![0.0]));
+        let bytes = serialized_index(writer);
+        let view = unsafe { bluge_usearch_index_view_buffer(bytes.as_ptr(), bytes.len()) };
+        assert!(!view.is_null());
+        assert_eq!(get(view, 7, values.len()), values);
+        assert_eq!(search(view, &values, 1, SearchFilter::None), before);
+        unsafe {
+            bluge_usearch_index_destroy(view);
+            bluge_usearch_index_destroy(writer);
         }
     }
 
@@ -255,6 +541,8 @@ const QUANTIZATION_F32: u32 = 1;
 const QUANTIZATION_F16: u32 = 2;
 const QUANTIZATION_BF16: u32 = 3;
 const QUANTIZATION_I8: u32 = 4;
+const QUANTIZATION_E5M2: u32 = 5;
+const QUANTIZATION_B1: u32 = 6;
 const ABI_VERSION: u32 = 5;
 
 static HARDWARE_COMPILED: OnceLock<CString> = OnceLock::new();
@@ -304,8 +592,86 @@ fn quantization_kind(quantization: u32) -> Option<ScalarKind> {
         QUANTIZATION_F16 => Some(ScalarKind::F16),
         QUANTIZATION_BF16 => Some(ScalarKind::BF16),
         QUANTIZATION_I8 => Some(ScalarKind::I8),
+        QUANTIZATION_E5M2 => Some(ScalarKind::E5M2),
+        QUANTIZATION_B1 => Some(ScalarKind::B1),
         _ => None,
     }
+}
+
+fn quantize_linf_i8(input: &[f32], out: &mut [i8]) -> Result<(), String> {
+    if input.len() != out.len() {
+        return Err("vector length must match index dimensionality".to_owned());
+    }
+    let mut max_abs = 0.0f32;
+    for &value in input {
+        if !value.is_finite() {
+            return Err("vector contains non-finite value".to_owned());
+        }
+        max_abs = max_abs.max(value.abs());
+    }
+    if max_abs > 0.0 {
+        let scale = 127.0 / f64::from(max_abs);
+        for (&value, quantized) in input.iter().zip(out) {
+            *quantized = (f64::from(value) * scale).round().clamp(-127.0, 127.0) as i8;
+        }
+    } else {
+        out.fill(0);
+    }
+    Ok(())
+}
+
+fn pack_b1(input: &[f32], out: &mut [b1x8]) -> Result<(), String> {
+    if out.len() != input.len().div_ceil(8) {
+        return Err("invalid packed vector length".to_owned());
+    }
+    if input.iter().any(|value| !value.is_finite()) {
+        return Err("vector contains non-finite value".to_owned());
+    }
+    out.fill(b1x8(0));
+    for (position, &value) in input.iter().enumerate() {
+        if value > 0.0 {
+            out[position / 8].0 |= 128u8 >> (position & 7);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_b1_distances(distances: &mut [f32], dims: usize) {
+    for distance in distances {
+        *distance = 1.0 - (std::f32::consts::PI * (*distance / dims as f32).clamp(0.0, 1.0)).cos();
+    }
+}
+
+fn add_vectors<'a>(
+    index: &Index,
+    rows: impl Iterator<Item = (u64, &'a [f32])>,
+) -> Result<(), String> {
+    let dims = index.dimensions();
+    match index.scalar_kind() {
+        ScalarKind::I8 if index.metric_kind() == MetricKind::Cos => {
+            let mut buffer = vec![0i8; dims];
+            for (key, vector) in rows {
+                quantize_linf_i8(vector, &mut buffer)?;
+                index.add(key, &buffer).map_err(|error| error.to_string())?;
+            }
+        }
+        ScalarKind::B1 => {
+            let mut buffer = vec![b1x8(0); dims.div_ceil(8)];
+            for (key, vector) in rows {
+                if vector.len() != dims {
+                    return Err("vector length must match index dimensionality".to_owned());
+                }
+                pack_b1(vector, &mut buffer)?;
+                index.add(key, &buffer).map_err(|error| error.to_string())?;
+            }
+        }
+        _ => {
+            for (key, vector) in rows {
+                index.add(key, vector).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn c_path(path: *const c_char) -> Result<String, String> {
@@ -404,10 +770,17 @@ pub extern "C" fn bluge_usearch_index_create(
     let Some(quantization) = quantization_kind(quantization) else {
         return ptr::null_mut();
     };
+    if quantization == ScalarKind::B1 && (metric != METRIC_COSINE || dimensions == 0) {
+        return ptr::null_mut();
+    }
     let result = catch_unwind(AssertUnwindSafe(|| {
         let options = IndexOptions {
             dimensions,
-            metric: metric_kind(metric)?,
+            metric: if quantization == ScalarKind::B1 {
+                MetricKind::Hamming
+            } else {
+                metric_kind(metric)?
+            },
             quantization,
             connectivity,
             expansion_add,
@@ -567,10 +940,7 @@ pub extern "C" fn bluge_usearch_index_add(
 ) -> i32 {
     mutation_status(handle, |handle| {
         let data = vector(data, len)?;
-        handle
-            .index
-            .add(key, data)
-            .map_err(|error| error.to_string())
+        add_vectors(&handle.index, std::iter::once((key, data)))
     })
 }
 
@@ -600,13 +970,10 @@ pub unsafe extern "C" fn bluge_usearch_index_add_batch(
             .ok_or_else(|| "batch vector length overflow".to_owned())?;
         let keys = unsafe { slice::from_raw_parts(keys, count) };
         let vectors = unsafe { slice::from_raw_parts(vectors, value_count) };
-        for (key, vector) in keys.iter().zip(vectors.chunks_exact(dimensions)) {
-            handle
-                .index
-                .add(*key, vector)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        add_vectors(
+            &handle.index,
+            keys.iter().copied().zip(vectors.chunks_exact(dimensions)),
+        )
     })
 }
 
@@ -716,6 +1083,35 @@ enum SearchFilter {
 
 impl SearchFilter {
     fn search(self, index: &Index, query: &[f32], count: usize) -> Result<Option<Matches>, String> {
+        match index.scalar_kind() {
+            ScalarKind::I8 if index.metric_kind() == MetricKind::Cos => {
+                let mut buffer = vec![0i8; index.dimensions()];
+                quantize_linf_i8(query, &mut buffer)?;
+                self.search_typed(index, &buffer, count)
+            }
+            ScalarKind::B1 => {
+                let dims = index.dimensions();
+                if query.len() != dims {
+                    return Err("vector length must match index dimensionality".to_owned());
+                }
+                let mut buffer = vec![b1x8(0); dims.div_ceil(8)];
+                pack_b1(query, &mut buffer)?;
+                let mut matches = self.search_typed(index, &buffer, count)?;
+                if let Some(matches) = &mut matches {
+                    normalize_b1_distances(&mut matches.distances, dims);
+                }
+                Ok(matches)
+            }
+            _ => self.search_typed(index, query, count),
+        }
+    }
+
+    fn search_typed<T: VectorType>(
+        self,
+        index: &Index,
+        query: &[T],
+        count: usize,
+    ) -> Result<Option<Matches>, String> {
         let matches = match self {
             Self::Allowed(_, 0) => return Ok(None),
             Self::None | Self::Excluded(_, 0) => index.search(query, count),

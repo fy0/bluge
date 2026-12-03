@@ -3,10 +3,13 @@
 package bluge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -49,7 +52,9 @@ func TestUSearchPhase0NativeQuantization(t *testing.T) {
 	} {
 		t.Run(backend.name, func(t *testing.T) {
 			baseline := backend.run(t, library, USearchVectorOptions{Quantization: VectorQuantizationF32})
-			for _, quantization := range []VectorQuantization{VectorQuantizationF16, VectorQuantizationBF16, VectorQuantizationI8} {
+			for _, quantization := range []VectorQuantization{
+				VectorQuantizationF16, VectorQuantizationBF16, VectorQuantizationI8, VectorQuantizationE5M2, VectorQuantizationB1,
+			} {
 				t.Run(string(quantization), func(t *testing.T) {
 					size := backend.run(t, library, USearchVectorOptions{Quantization: quantization})
 					if size <= 0 || size*4 >= baseline*3 {
@@ -107,7 +112,8 @@ func phase0Embedded(t *testing.T, library string, options USearchVectorOptions) 
 	phase0WriteVectors(t, write, true)
 	var size int64
 	phase0ReadVectors(t, read, false, func(reader *Reader) {
-		source := reader.vector.(*embeddedUSearchVectorIndex).fields[embeddedBenchField][0].payload
+		part := reader.vector.(*embeddedUSearchVectorIndex).fields[embeddedBenchField][0]
+		source := part.payload
 		size = int64(len(source.Data))
 		merged, err := backend.WithOptions(options).MergeVectorPayload(embeddedBenchField, []segment.VectorMergeInput{{
 			Payload: source, NewDocNums: []uint64{0, math.MaxUint64, 1},
@@ -115,6 +121,22 @@ func phase0Embedded(t *testing.T, library string, options USearchVectorOptions) 
 		phase0Check(t, err)
 		if !slices.Equal(merged.DocIDs, []uint32{0, 1}) || len(merged.Data) == 0 {
 			t.Fatalf("unexpected merged payload: %v, %d bytes", merged.DocIDs, len(merged.Data))
+		}
+		if !usearchPayloadHeaderMatches(merged.Data, phase0Dimensions, VectorCosine, options.Quantization) ||
+			!collectionNativeMergeHeaderMatches(merged.Data, VectorSpaceSpec{Dims: phase0Dimensions, Similarity: VectorCosine}) {
+			t.Fatalf("merged payload has the wrong header for %s", options.Quantization)
+		}
+		api := part.api
+		handle, err := backend.openEmbeddedPayload(&api, embeddedBenchField, merged)
+		phase0Check(t, err)
+		defer func() {
+			api.destroy(handle)
+			runtime.KeepAlive(merged.Data)
+		}()
+		keys, distances, err := searchUSearch(api, handle, phase0Vector(0), 1, nil)
+		phase0Check(t, err)
+		if !slices.Equal(keys, []uint64{1}) || usearchScore(VectorCosine, float64(distances[0])) < 0.99 {
+			t.Fatalf("merged payload search: keys %v, distances %v", keys, distances)
 		}
 	})
 	phase0WriteVectors(t, write, false)
@@ -183,6 +205,111 @@ func phase0ReadCollection(t *testing.T, config CollectionConfig, spec VectorSpac
 	if len(hits) == 0 || hits[0].Score < 0.99 {
 		t.Fatalf("expected an exact Collection cosine match, got %v", hits)
 	}
+}
+
+func phase0CosineI8Vector(cluster, blocks int) []float32 {
+	values := make([]float32, 1024)
+	var normSquared float64
+	for position := range values {
+		value := 0.9
+		if position%32 >= 16 {
+			value = 1.1
+		}
+		if position < blocks*32 {
+			if position%2 == 0 {
+				value += 0.065
+			} else {
+				value -= 0.065
+			}
+		}
+		if bits.OnesCount(uint(cluster&(position/2%8)))%2 != 0 {
+			value = -value
+		}
+		values[position] = float32(value)
+		normSquared += value * value
+	}
+	norm := float32(math.Sqrt(normSquared))
+	for position := range values {
+		values[position] /= norm
+	}
+	return values
+}
+
+func TestUSearchCosineI8HighDimRecall(t *testing.T) {
+	const count, k = 256, 10
+	library := embeddedTestLibrary(t)
+	ctx := context.Background()
+	options := USearchVectorOptions{Quantization: VectorQuantizationI8, ExpansionAdd: count, ExpansionSearch: count}
+	vectors := make([][]float32, count)
+	for row := range vectors {
+		vectors[row] = phase0CosineI8Vector(row/32, row%32+1)
+	}
+	checkRecall := func(t *testing.T, search func([]float32) ([]VectorHit, error)) {
+		t.Helper()
+		for cluster := range 8 {
+			for _, blocks := range []int{0, 32} {
+				query := phase0CosineI8Vector(cluster, blocks)
+				exact := make([]VectorHit, count)
+				for row, values := range vectors {
+					exact[row] = VectorHit{ID: phase1ID(row), Score: vectorScore(VectorCosine, query, values)}
+				}
+				slices.SortFunc(exact, func(first, second VectorHit) int { return cmp.Compare(second.Score, first.Score) })
+				hits, err := search(query)
+				phase0Check(t, err)
+				var correct int
+				for _, hit := range hits {
+					if slices.ContainsFunc(exact[:k], func(want VectorHit) bool { return want.ID == hit.ID }) {
+						correct++
+					}
+				}
+				if len(hits) != k || correct < 9 {
+					t.Fatalf("cluster %d, blocks %d: recall %d/%d (%d hits)", cluster, blocks, correct, k, len(hits))
+				}
+			}
+		}
+	}
+	t.Run("embedded", func(t *testing.T) {
+		backend := NewEmbeddedUSearchVectorBackend().WithLibraryPath(library).WithOptions(options)
+		config := DefaultConfig(t.TempDir()).WithVectorBackend(backend)
+		docs := make([]*Document, count)
+		for row, values := range vectors {
+			docs[row] = NewDocument(string(phase1ID(row))).AddField(NewVectorField(embeddedBenchField, values))
+		}
+		phase1Write(t, config, [][]*Document{docs})
+		reader, err := OpenReader(config)
+		phase0Check(t, err)
+		defer func() { phase0Check(t, reader.Close()) }()
+		checkRecall(t, func(query []float32) ([]VectorHit, error) {
+			return reader.VectorSearch(ctx, embeddedBenchField, query, k, nil)
+		})
+	})
+	t.Run("collection", func(t *testing.T) {
+		config := DefaultCollectionConfig(t.TempDir())
+		config.LibraryPath, config.USearchOptions = library, options
+		collection, err := OpenCollection(config)
+		phase0Check(t, err)
+		t.Cleanup(func() { phase0Check(t, collection.Close()) })
+		spec := VectorSpaceSpec{ID: "recall", Field: embeddedBenchField, Dims: len(vectors[0]), Similarity: VectorCosine}
+		phase0Check(t, collection.CreateVectorSpace(spec))
+		docs := make([]*Document, count)
+		for row := range docs {
+			docs[row] = NewDocument(string(phase1ID(row)))
+		}
+		revisions, err := collection.UpsertDocuments(docs)
+		phase0Check(t, err)
+		records := make([]VectorRecord, count)
+		for row, revision := range revisions {
+			records[row] = VectorRecord{ID: revision.ID, Revision: revision.Revision, Vector: vectors[row]}
+		}
+		phase0Check(t, collection.UpsertVectors(spec.ID, records))
+		phase0Check(t, collection.CompactVectors(spec.ID))
+		reader, err := OpenCollectionReader(config, spec.ID)
+		phase0Check(t, err)
+		defer func() { phase0Check(t, reader.Close()) }()
+		checkRecall(t, func(query []float32) ([]VectorHit, error) {
+			return reader.SearchVectorRequest(ctx, spec.ID, NewVectorSearchRequest(spec.Field, query).SetK(k))
+		})
+	})
 }
 
 func TestCollectionPhase0ExclusionAndReadOnlyGeneration(t *testing.T) {

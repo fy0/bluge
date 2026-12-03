@@ -37,6 +37,9 @@ func (space collectionSpace) validateStorage() error {
 		if usearchQuantization(space.Quantization) == 0 {
 			return fmt.Errorf("unsupported usearch quantization %q", space.Quantization)
 		}
+		if !validUSearchQuantizationForSimilarity(space.Quantization, space.Spec.Similarity) {
+			return fmt.Errorf("usearch quantization %q does not support similarity %q", space.Quantization, space.Spec.Similarity)
+		}
 	default:
 		return fmt.Errorf("unsupported vector space storage %q", space.Storage)
 	}
