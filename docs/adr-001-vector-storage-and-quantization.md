@@ -213,8 +213,27 @@ typed_output[i] = static_cast<int8_t>(clamp(x[i] * 127.0 / magnitude, -127.0, 12
 
 ---
 
-## 6. 后续演进计划
+## 6. 单条 BM25 查询多段并行（暂不纳入计划）
 
-1. **高优先级 — `usearch-ffi` `Cosine + I8` $L_\infty$ 直写优化**：通过单元测试验证 256d/1024d 纯向量 Recall@10 与零回归延迟后，可将 `I8` 推广至高维 1/4 体积推荐档位。
-2. **中优先级 — `Collection Flat` 可选 `SQ8` 档位**：在纯 Go `BCFL` 格式上增加 per-vector `int8 + float32 scale`（`260 B/vec @256d`，零图开销，`99.43%` R@10），面向极致体积敏感的小/中规模纯 Go 场景。
-3. **下游配置暴露**：在 `bce-go-rag`（`RAG_VECTOR_QUANTIZATION`）和 `bluegrep` 中正式开放量化配置项，并引用本 ADR 第 4 节作为选型指南。
+曾评估是否像向量侧（`vector_usearch_embedded_search.go`）一样，在 `Snapshot` 上先汇总全局 `CollectionStats` 与 `docFreq` 构造共享 `BM25Scorer`，再按 segment 并行打分并用原子最低入堆分维持 Block-Max WAND 剪枝。
+
+**决策：暂不纳入近期开发计划（Deferred / Opt-in 远期候选项）**，理由如下：
+1. **侵入面大**：BM25 检索层面向全局 `docNum` 统一抽象，拆分为多段并行需要同时改造 `index.Snapshot`、`search/searcher` 组合检索器与 `search/collector`（含聚合与排序归并）。
+2. **实测主瓶颈不在此**：154 万文档 / 20 段纯 BM25 Top-5 中位仅 `1.666 ms`；`bluegrep` 端到端仅 `3.00 ms`；高并发服务下多请求已打满 CPU，单查拆多核反而增加调度竞争。
+3. **存在 ROI 高得多的直接优化**：`pb2k` 上 `branch=28–60 ms` 的真正开销来自 `HybridSearch` 文本/向量串行、`vectorFilterDocumentNumbers` 未设 `Score="none"` 导致未触发 `disjunction:unadorned` Roaring 位图合并，以及 `BooleanQuery` 缺少非打分 `Filter` 子句。
+
+---
+
+## 7. 后续演进计划（已启动分批实施）
+
+1. **Batch 1 — `usearch-ffi` 与 Go 扩展量化**：
+   - `Cosine + I8` $L_\infty$ 直写绕过 `cast_to_i8_gt`（零磁盘格式变化，修复 1024d 召回塌陷）；
+   - 开放 `E5M2`（FP8，AVX2+F16C 快路径）与 `B1`（1-bit Hamming 二值量化）。
+2. **Batch 2 — 纯 Go `Flat SQ8` 与 `Collection` 两阶段 Rescore**：
+   - `Collection Flat`（`BCFL` header 保留位编码）与 `Embedded Flat` 增加 `SQ8`（per-vector `float32 scale + int8`，~25% 体积、零图开销）；
+   - `Collection v5` 增加可选 `RescoreQuantization`（`sq8` / `f32`），支持 `B1`（或其他低位量化）粗排 + mmap 高精度两阶段精排。
+3. **Batch 3 — 过滤快路径与 `HybridSearch` 并发**：
+   - `AllMatches.SetScore("none")` 与 `vectorFilterDocumentNumbers` 启用无打分模式，释放既有 `disjunction:unadorned` / `conjunction:unadorned` Roaring 位图并交优化；
+   - 新增 `BooleanQuery.AddFilter(...)` 非打分过滤子句与 `NewTermsQuery(field, terms...)` 高基数成员过滤；
+   - `HybridSearch` 文本与向量两路并发执行，且过滤条件走 `AddFilter` 不污染 BM25 文本分。
+4. **下游配置暴露**：在 `bce-go-rag`（`RAG_VECTOR_QUANTIZATION`）和 `bluegrep` 中正式开放量化配置项，并引用本 ADR 第 4 节作为选型指南。
