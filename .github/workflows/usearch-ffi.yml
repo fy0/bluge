@@ -115,9 +115,10 @@ jobs:
             cxx: clang++
             linker: clang
             linker_env: CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER
+            xcode_developer_dir: /Applications/Xcode_16.4.app/Contents/Developer
             compiler: Xcode 16.4 Apple Clang + Rust 1.90.0 Darwin target
             runtime: macOS system libc++
-          - runner: macos-15
+          - runner: macos-26
             target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64
@@ -128,7 +129,7 @@ jobs:
             cxx: clang++
             linker: clang
             linker_env: CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER
-            compiler: Xcode 16.4 Apple Clang + Rust 1.90.0 Darwin target
+            compiler: Xcode Apple Clang + Rust 1.90.0 Darwin target
             runtime: macOS system libc++
     steps:
       - name: Checkout
@@ -192,12 +193,22 @@ jobs:
           test "$(g++-13 -dumpversion)" = "13"
 
       - name: Select Xcode
+        id: darwin-xcode
         if: matrix.goos == 'darwin'
         shell: bash
         run: |
-          developer_directory="/Applications/Xcode_16.4.app/Contents/Developer"
-          test -d "$developer_directory"
-          echo "DEVELOPER_DIR=$developer_directory" >> "$GITHUB_ENV"
+          developer_directory="${{ matrix.xcode_developer_dir }}"
+          if [[ -n "$developer_directory" ]]; then
+            test -d "$developer_directory"
+            echo "DEVELOPER_DIR=$developer_directory" >> "$GITHUB_ENV"
+          else
+            developer_directory="$(xcode-select -p)"
+            test -d "$developer_directory"
+          fi
+          xcode_version="$(DEVELOPER_DIR="$developer_directory" xcodebuild -version | awk '/^Xcode / {print $2; exit}')"
+          test -n "$xcode_version"
+          echo "compiler=Xcode ${xcode_version} Apple Clang + Rust 1.90.0 Darwin target" >> "$GITHUB_OUTPUT"
+          DEVELOPER_DIR="$developer_directory" xcodebuild -version
           DEVELOPER_DIR="$developer_directory" xcrun clang --version
 
       - name: Verify Windows compiler target
@@ -497,17 +508,21 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             bluge_version="${GITHUB_REF_NAME#v}"
           fi
+          compiler="${{ matrix.compiler }}"
+          if [[ "${{ matrix.goos }}" == "darwin" && -n "${{ steps.darwin-xcode.outputs.compiler }}" ]]; then
+            compiler="${{ steps.darwin-xcode.outputs.compiler }}"
+          fi
           jq -n \
             --arg adapter_version "$adapter_version" \
             --arg binary "${{ matrix.binary }}" \
-            --arg bluge_version "$bluge_version" \
+            --arg bluge_version "$blugeVersion" \
             --arg engine "usearch" \
             --arg source_commit "${{ github.sha }}" \
             --arg usearch_version "$usearch_version" \
             --arg target "${{ matrix.target }}" \
             --arg goos "${{ matrix.goos }}" \
             --arg goarch "${{ matrix.goarch }}" \
-            --arg compiler "${{ matrix.compiler }}" \
+            --arg compiler "$compiler" \
             --arg runtime "${{ matrix.runtime }}" \
             --arg hardware_compiled "${{ steps.unix-probe.outputs.compiled }}" \
             --arg hardware_available "${{ steps.unix-probe.outputs.available }}" \
