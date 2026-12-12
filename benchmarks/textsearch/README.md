@@ -1,5 +1,10 @@
 # Resident text search comparison
 
+The [ID sorting report](../../docs/id-order-20261212.md) compares exact
+tie-breaking across ID layouts, cursor pagination, and mixed workloads
+with and without constant-score queries. See [idbench](idbench/README.md)
+to reproduce the frozen-snapshot checks.
+
 The [parallel search report](../../docs/parallel-search-20261212.md) covers
 batched decoding, mixed short and long lists, Chinese notes and a
 [fixed workload](holdout/README.md) with skewed segments and deletions.

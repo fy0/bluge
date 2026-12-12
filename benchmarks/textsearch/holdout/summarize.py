@@ -26,7 +26,7 @@ def rank(times, p):
     return times[(len(times) * p - 1) // 100]
 
 
-def verify(row, facts):
+def verify(row, facts, cases):
     """Check invariants shared by all modes, processes and worker counts."""
     layout = row["layout"]
     require(layout in LAYOUTS, "unexpected layout")
@@ -41,7 +41,7 @@ def verify(row, facts):
     require((index, lengths) == facts.setdefault(layout, (index, lengths)), f"{layout}: index mismatch")
     env = row["go"], row["gomaxprocs"]
     require(env == facts.setdefault("environment", env), "Go or GOMAXPROCS mismatch")
-    require(tuple(c["name"] for c in row["cases"]) == CASES, f"{layout}: missing or reordered cases")
+    require(tuple(c["name"] for c in row["cases"]) == cases, f"{layout}: missing or reordered cases")
     for c in row["cases"]:
         key = layout, c["name"]
         signature = c["total"], c["digest"]
@@ -53,13 +53,13 @@ def verify(row, facts):
         require(rank(times, 50) == c["p50_ns"] and rank(times, 95) == c["p95_ns"], f"{key}: percentile mismatch")
         for name in ("raw_postings", "raw_scored", "partitions"):
             require(type(c[name]) is int and c[name] >= 0, f"{key}: invalid {name}")
-    expected = len(CASES) * facts["rounds"] * 1e9 / row["elapsed_ns"]
+    expected = len(cases) * facts["rounds"] * 1e9 / row["elapsed_ns"]
     require(expected > 0 and math.isclose(expected, row["qps"], rel_tol=1e-8), "QPS mismatch")
     for name in ("bytes_per_op", "allocs_per_op"):
         require(math.isfinite(row[name]) and row[name] >= 0, f"invalid {name}")
 
 
-def load(args):
+def load(args, cases):
     reports = defaultdict(list)
     runs = defaultdict(set)
     parallel = {}
@@ -80,7 +80,7 @@ def load(args):
                 for line, text in enumerate(stream, 1):
                     try:
                         row = json.loads(text)
-                        verify(row, facts)
+                        verify(row, facts, cases)
                         workers = row["workers"]
                         if workers != 1:
                             require(workers > 1 and workers == facts.setdefault("workers", workers), "worker mismatch")
@@ -97,7 +97,7 @@ def load(args):
     count = len(runs[args.baseline])
     require(args.runs is None or args.runs == count, f"expected {args.runs} runs, got {count}")
     require(all(ids == runs[args.baseline] for ids in runs.values()), f"unmatched runs {dict(runs)}")
-    print(f"verified {len(runs)} modes x {count} runs x 6 rows x {len(CASES)} cases x {facts['rounds']} samples",
+    print(f"verified {len(runs)} modes x {count} runs x 6 rows x {len(cases)} cases x {facts['rounds']} samples",
           file=sys.stderr)
     return reports, parallel, count
 
@@ -123,9 +123,11 @@ def main():
     parser.add_argument("--baseline", default="before", help="reference mode for percentage changes")
     parser.add_argument("--runs", type=int, help="expected number of process runs per mode")
     parser.add_argument("--rounds", type=int, help="expected timed samples per case in each process")
+    parser.add_argument("--without-ties", action="store_true", help="require the 18 cases excluding the two tag queries")
     args = parser.parse_args()
+    cases = tuple(c for c in CASES if not args.without_ties or not c.startswith("ties/"))
     try:
-        reports, parallel, runs = load(args)
+        reports, parallel, runs = load(args, cases)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     csvout = csv.writer(sys.stdout, lineterminator="\n")
@@ -136,7 +138,7 @@ def main():
         for layout in ("all", *LAYOUTS):
             groups = {mode: [r for r in reports[mode, workers] if layout == "all" or layout == r["layout"]]
                       for mode in parallel}
-            for case in ("all", *CASES):
+            for case in ("all", *cases):
                 _, baseline, _ = metrics(groups[args.baseline], case)
                 for mode, rows in groups.items():
                     n, values, warmup = metrics(rows, case)

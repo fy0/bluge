@@ -30,6 +30,7 @@ var (
 	parallel = flag.Int("parallel", 1, "maximum in-query parallelism (requires library support above 1)")
 	reverse  = flag.Bool("reverse", false, "measure layouts in reverse order to check for time-dependent effects")
 	only     = flag.String("layout", "", "measure only one layout (even, skew, deleted) in this process")
+	noTies   = flag.Bool("without-ties", false, "omit both constant-score tag queries, including warm-up")
 )
 
 func check(err error) {
@@ -142,6 +143,11 @@ func benchmark(path, name string) {
 	defer func() { check(ref.Close()) }()
 
 	qs := cases()
+	if *noTies {
+		qs = slices.DeleteFunc(qs, func(q workload) bool {
+			return q.name == "ties/score" || q.name == "ties/score+id"
+		})
+	}
 	probe := &snapshotProbe{}
 	live, err := r.Count()
 	check(err)

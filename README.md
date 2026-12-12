@@ -69,6 +69,8 @@ Replaying the October index scored 1,979 of 287,959 matches for `LOCATION`.
 The [text search comparison](benchmarks/textsearch/README.md) measures how
 Boolean queries, exact totals, weighted fields and ID tie-breaking change
 this result against Bleve v2.5.7.
+The [ID sorting experiments](docs/id-order-20261212.md) separate workloads
+with many equal scores from mixed queries and test both ID directions.
 
 For large, multi-segment BM25 queries, `bluge.DefaultConfig(path).WithSearchParallelism(4)`
 allows up to four workers per eligible query, including the caller. The default
