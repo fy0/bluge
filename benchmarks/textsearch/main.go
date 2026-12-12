@@ -32,6 +32,7 @@ var (
 	location  = flag.String("location", "", "query an existing README Bluge index read-only instead of building synthetic indexes")
 	notes     = flag.Bool("notes", false, "use the Chinese notes and 60 graded queries in zhnotes")
 	parallel  = flag.Int("parallel", 1, "also measure standard aggregations with up to this many Bluge workers")
+	cache     = flag.Uint64("cache-bytes", 0, "also measure a separate OpenReader with this posting cache budget")
 )
 
 func check(err error) {
@@ -201,8 +202,8 @@ func compare(name string, bq bluge.Query, vq query.Query, readers map[string]*bl
 				return out
 			}, nil).total
 		}
-		var openIDs []string
-		for _, mode := range []string{"open", "writer"} {
+		var baseline result
+		for _, mode := range []string{"open", "writer", "cached"} {
 			reader := readers[mode]
 			if reader == nil {
 				continue
@@ -216,7 +217,7 @@ func compare(name string, bq bluge.Query, vq query.Query, readers map[string]*bl
 				req.workers = *parallel
 				parallelResult := measure(fmt.Sprintf("%s,%s,standard-p%d", key, mode, *parallel), run, req)
 				if parallelResult.total != exact.total || !slices.Equal(parallelResult.ids, exact.ids) {
-					panic("parallel mismatch: " + key)
+					panic("parallel mismatch: " + mode + " " + key)
 				}
 			}
 			if !slices.Equal(basic.ids, exact.ids) || len(exact.ids) != min(*top, int(exact.total)) ||
@@ -224,12 +225,24 @@ func compare(name string, bq bluge.Query, vq query.Query, readers map[string]*bl
 				panic(fmt.Sprintf("%s %s mismatch: Bluge %+v / %+v, Bleve total %d", key, mode, basic, exact, expected))
 			}
 			if mode == "open" {
-				openIDs = exact.ids
-			} else if id && !slices.Equal(openIDs, exact.ids) {
-				panic("reader mismatch with ID tie-break: " + key)
+				baseline = exact
+			} else if baseline.total != exact.total || (id || mode == "cached") && !slices.Equal(baseline.ids, exact.ids) {
+				// The writer can merge segments and change natural tie order.
+				// Both OpenReaders use the same on-disk snapshot.
+				panic("reader mismatch: " + mode + " " + key)
 			}
 		}
 	}
+}
+
+func openCached(cfg bluge.Config) *bluge.Reader {
+	opt, ok := any(cfg).(interface{ WithPostingCacheBytes(uint64) bluge.Config })
+	if !ok {
+		panic("this Bluge revision does not support -cache-bytes")
+	}
+	reader, err := bluge.OpenReader(opt.WithPostingCacheBytes(*cache))
+	check(err)
+	return reader
 }
 
 func main() {
@@ -246,10 +259,16 @@ func main() {
 	}
 	fmt.Println(header)
 	if *location != "" {
-		r, err := bluge.OpenReader(bluge.DefaultConfig(*location))
+		cfg := bluge.DefaultConfig(*location)
+		r, err := bluge.OpenReader(cfg)
 		check(err)
 		defer r.Close()
-		compare("location,body", bluge.NewMatchQuery("LOCATION").SetField("body").SetOperator(bluge.MatchQueryOperatorAnd), nil, map[string]*bluge.Reader{"open": r}, nil)
+		readers := map[string]*bluge.Reader{"open": r}
+		if *cache > 0 {
+			readers["cached"] = openCached(cfg)
+			defer readers["cached"].Close()
+		}
+		compare("location,body", bluge.NewMatchQuery("LOCATION").SetField("body").SetOperator(bluge.MatchQueryOperatorAnd), nil, readers, nil)
 		return
 	}
 	dir, err := os.MkdirTemp("", "textsearch-*")
@@ -276,16 +295,22 @@ func main() {
 	bv, err := bleve.OpenUsing(path, map[string]interface{}{"read_only": true})
 	check(err)
 	defer bv.Close()
+	// Pin both read-only snapshots before starting the writer's merge planner.
+	open, err := bluge.OpenReader(cfg)
+	check(err)
+	defer open.Close()
+	readers := map[string]*bluge.Reader{"open": open}
+	if *cache > 0 {
+		readers["cached"] = openCached(cfg)
+		defer readers["cached"].Close()
+	}
 	w, err := bluge.OpenWriter(cfg)
 	check(err)
 	defer w.Close()
 	writer, err := w.Reader()
 	check(err)
 	defer writer.Close()
-	open, err := bluge.OpenReader(cfg)
-	check(err)
-	defer open.Close()
-	readers := map[string]*bluge.Reader{"open": open, "writer": writer}
+	readers["writer"] = writer
 	if *notes {
 		_, queries := zhnotes.BuildDataset()
 		a := cjk.Analyzer()

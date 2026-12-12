@@ -32,6 +32,7 @@ type probe struct {
 	*bluge.TopNSearch
 	c        *collector.TopNCollector
 	segments []int64
+	cache    interface{ PostingCacheBytes() uint64 }
 }
 
 func (p *probe) Collector() search.Collector {
@@ -41,7 +42,9 @@ func (p *probe) Collector() search.Collector {
 
 func (p *probe) Searcher(r search.Reader, cfg bluge.Config) (search.Searcher, error) {
 	if p.segments == nil {
-		for _, s := range r.(*index.Snapshot).Segments() {
+		snapshot := r.(*index.Snapshot)
+		p.cache, _ = any(snapshot).(interface{ PostingCacheBytes() uint64 })
+		for _, s := range snapshot.Segments() {
 			p.segments = append(p.segments, s.(interface{ FullSize() int64 }).FullSize())
 		}
 	}

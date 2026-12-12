@@ -12,11 +12,14 @@ from pathlib import Path
 from statistics import mean, median
 
 LAYOUTS = {"ordered": [100], "permuted": [9, 32, 13, 29, 17], "prefix": [11, 5, 23, 2, 17, 36, 6]}
+MIX_LAYOUTS = {"short": [31, 17, 24, 28], "long": [12, 7, 19, 41, 13, 8], "churn": [12, 7, 19, 41, 13, 8]}
 TIES = tuple(f"{query}/{order}" for order in ("asc", "desc") for query in ("tie", "sparse", "tier", "page"))
 CONTROLS = ("tie/score", "miss", "rare", "or", "min2", "weighted", "filter")
 CASES = TIES + CONTROLS
 DENSE = tuple(f"{q}/{order}" for q in ("union", "pair", "quorum", "intersect", "nested")
               for order in ("score", "asc", "desc"))
+MIX = tuple(f"{q}/{order}" for q in ("wide", "six", "two", "and", "weighted", "mixed", "sparse", "common", "tail")
+            for order in ("score", "asc"))
 COUNTERS = ("raw_postings", "raw_scored", "partitions", "id_comparisons", "id_blocks_skipped", "id_values_loaded")
 
 
@@ -29,15 +32,20 @@ def percentile(sorted_times, percent):
     return sorted_times[(len(sorted_times) * percent - 1) // 100]
 
 
-def check(row, known, names):
+def check(row, known, names, layouts, first):
     layout, lens = row["layout"], row["segment_lengths"]
-    require(layout in LAYOUTS, "unknown layout")
+    require(layout in layouts, "unknown layout")
+    require(row[first+"_ns"] > 0, "invalid first-query timing")
     n = sum(lens)
     require(n == known.setdefault("n", n), "inconsistent document count")
-    expected = [n * sum(LAYOUTS[layout][:i+1]) // 100 for i in range(len(lens))]
-    require(len(lens) == len(LAYOUTS[layout]) and lens == [e-b for b, e in zip([0]+expected, expected)],
-            "unexpected segment sizes")
-    live = n - (n+10)//11 if layout == "prefix" else n
+    weights = layouts[layout]
+    expected = [n * sum(weights[:i+1]) // 100 for i in range(len(weights))]
+    require(lens == [e-b for b, e in zip([0]+expected, expected)], "unexpected segment sizes")
+    live = n
+    if layout == "prefix":
+        live -= len(range(0, n, 11))
+    if layout == "churn":
+        live -= len(range(5, n, 17))
     require(row["live"] == live, "unexpected live count")
     sha = row["index_sha256"]
     require(re.fullmatch("[0-9a-f]{64}", sha) and sha == known.setdefault(layout, sha), "snapshot changed")
@@ -55,7 +63,7 @@ def check(row, known, names):
     require(math.isclose(row["qps"], 1e9*len(names)*known["rounds"]/row["elapsed_ns"]), "bad throughput")
 
 
-def load(args):
+def load(args, names, layouts, first):
     data, runs, parallel, known = defaultdict(list), defaultdict(set), {}, {}
     if args.rounds:
         known["rounds"] = args.rounds
@@ -72,7 +80,13 @@ def load(args):
             with path.open(encoding="utf-8-sig") as f:
                 for line in f:
                     row = json.loads(line)
-                    check(row, known, DENSE if args.dense else CASES)
+                    check(row, known, names, layouts, first)
+                    budget = row.get("cache_budget_bytes", 0)
+                    if "cache_budget_bytes" in row or "cache_used_bytes" in row:
+                        used = row.get("cache_used_bytes")
+                        require(type(budget) is int and type(used) is int and 0 < budget < 2**64 and 0 <= used <= budget,
+                                "invalid posting cache size or budget")
+                    require(budget == known.setdefault(("cache_budget", mode), budget), "posting cache budget changed")
                     w, layout, p = row["workers"], row["layout"], row["parallel"]
                     require(w >= 1 and p == parallel.setdefault(mode, p), "inconsistent worker settings")
                     require((w, layout) not in keys, "duplicate layout or worker group")
@@ -80,7 +94,7 @@ def load(args):
                     data[mode, w].append(row)
             workers = {w for w, _ in keys}
             require(1 in workers and len(workers) <= 2 and workers == known.setdefault("workers", workers)
-                    and len(keys) == len(workers)*3, f"missing or incompatible groups in {path.name}")
+                    and len(keys) == len(workers)*len(layouts), f"missing or incompatible groups in {path.name}")
     indices = next(iter(runs.values()))
     require(all(v == indices for v in runs.values()) and (args.runs is None or len(indices) == args.runs),
             "inconsistent run numbers")
@@ -107,25 +121,28 @@ def main():
     parser.add_argument("files", nargs="+", help="mode-N.jsonl paths or glob patterns")
     parser.add_argument("--runs", type=int)
     parser.add_argument("--rounds", type=int)
-    parser.add_argument("--dense", action="store_true", help="validate the dense Boolean suite")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--dense", action="store_true", help="validate the dense Boolean suite")
+    suite.add_argument("--mix", action="store_true", help="validate the mixed-frequency suite")
     args = parser.parse_args()
+    layouts = MIX_LAYOUTS if args.mix else LAYOUTS
+    groups = {"all": CASES, "ties": TIES, "controls": CONTROLS}
+    first = "first_tie_asc"
+    if args.dense or args.mix:
+        groups = {"all": MIX if args.mix else DENSE}
+        for order in (("score", "asc") if args.mix else ("score", "asc", "desc")):
+            groups[order] = tuple(q for q in groups["all"] if q.endswith("/"+order))
+        first = "first_mix" if args.mix else "first_dense"
+    groups.update({q: (q,) for q in groups["all"]})
     try:
-        data = load(args)
+        data = load(args, groups["all"], layouts, first)
     except (OSError, KeyError, ArithmeticError, TypeError, ValueError) as exc:
         parser.error(str(exc))
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    groups = {"all": CASES, "ties": TIES, "controls": CONTROLS}
-    first = "first_tie_asc"
-    if args.dense:
-        groups = {"all": DENSE}
-        for order in ("score", "asc", "desc"):
-            groups[order] = tuple(q for q in DENSE if q.endswith("/"+order))
-        first = "first_dense"
-    groups.update({q: (q,) for q in groups["all"]})
     writer.writerow(["mode", "parallel", "workers", "layout", "case", "samples", "mean_ms", "p50_ms", "p95_ms",
                      "p99_ms", "qps", "bytes_per_op", "allocs_per_op", first+"_ms", *COUNTERS])
     for (mode, w), rows in sorted(data.items()):
-        for layout in ("all", *LAYOUTS):
+        for layout in ("all", *layouts):
             group = [r for r in rows if layout == "all" or r["layout"] == layout]
             for case, names in groups.items():
                 values = summarize(group, case, names, first)

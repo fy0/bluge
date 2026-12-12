@@ -43,8 +43,7 @@ func (r postingBatchReader) ScoringColumn(ctx context.Context, owner any, term s
 	if s == nil || owner != s || !r.recycle || r.intersected || len(s.segment) == 0 {
 		return scoreblock.View{}, nil
 	}
-	budget := s.parent.config.PostingCacheBytes
-	if budget == 0 || string(r.term) != term {
+	if s.parent.config.PostingCacheBytes == 0 || string(r.term) != term {
 		return scoreblock.View{}, nil
 	}
 	last := len(s.segment) - 1
@@ -59,10 +58,14 @@ func (r postingBatchReader) ScoringColumn(ctx context.Context, owner any, term s
 			return scoreblock.View{}, nil
 		}
 	}
-	c := &s.columns
 	// The term searcher holds a stable string even if a caller reused
 	// the byte buffer originally passed to PostingsIterator.
-	key := postingKey{field: r.field, term: term}
+	return s.scoringColumn(ctx, docs, postingKey{field: r.field, term: term})
+}
+
+func (s *Snapshot) scoringColumn(ctx context.Context, docs uint64, key postingKey) (scoreblock.View, error) {
+	c := &s.columns
+	budget := s.parent.config.PostingCacheBytes
 	c.mu.Lock()
 	if v, ok := c.views[key]; ok {
 		c.mu.Unlock()

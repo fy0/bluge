@@ -72,6 +72,14 @@ this result against Bleve v2.5.7.
 The [ID sorting experiments](docs/id-order-20261212.md) separate workloads
 with many equal scores from mixed queries and test both ID directions.
 
+The [posting and scoring experiments](docs/posting-windows-20261213.md)
+cover v3 batch decoding, exact BM25 pruning and indexes with deletions.
+Frequently reused terms in dense Boolean queries can benefit from
+`bluge.DefaultConfig(path).WithPostingCacheBytes(8 << 20)`. This example
+sets an estimated 8 MiB budget per active snapshot. The default is zero.
+Entries retain raw frequencies and field lengths until the snapshot closes.
+Measure the first query and the number of live snapshots before enabling it.
+
 For large, multi-segment BM25 queries, `bluge.DefaultConfig(path).WithSearchParallelism(4)`
 allows up to four workers per eligible query, including the caller. The default
 is serial. Measure tail latency at your expected request concurrency before

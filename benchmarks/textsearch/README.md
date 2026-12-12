@@ -1,5 +1,9 @@
 # Resident text search comparison
 
+The [posting and scoring report](../../docs/posting-windows-20261213.md)
+compares v3 batch decoding, BM25 bounds, optional posting columns and
+parallel search across new [mixed-frequency workloads](idbench/README.md).
+
 The [ID sorting report](../../docs/id-order-20261212.md) compares exact
 tie-breaking across ID layouts, cursor pagination, and mixed workloads
 with and without constant-score queries. See [idbench](idbench/README.md)
@@ -35,6 +39,11 @@ also came from different measurement dates.
 Use `-notes` to run the [Chinese notes experiment](zhnotes/README.md).
 The 207 synthetic documents, 60 queries and relevance labels are in this
 module. No external checkout or download is needed for that workload.
+
+Add `-cache-bytes 8388608` to measure a separate read-only Bluge snapshot
+with an 8 MiB estimated posting budget. Rows marked `cached` follow the
+ordinary readers. The runner checks both the exact count and ordered IDs
+against `open` for each sort. A zero budget omits these extra rows.
 
 Add `-parallel 4` to measure an additional `standard-p4` row on the same
 snapshot immediately after each serial `standard` row. The runner checks

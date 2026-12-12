@@ -31,25 +31,32 @@ func main() {
 	root := flag.String("index", "", "index root")
 	buildAll := flag.Bool("build", false, "create indexes and exit")
 	n := flag.Int("docs", 48000, "number of documents to index before deletions")
-	layout := flag.String("layout", "", "measure ordered, permuted or prefix")
+	layout := flag.String("layout", "", "measure ordered, permuted or prefix (short, long or churn with -mix)")
 	rounds := flag.Int("rounds", 20, "timed repetitions per case")
 	workers := flag.Int("workers", 8, "also measure this many concurrent requests (1 to disable)")
 	parallel := flag.Int("parallel", 1, "maximum workers within each request")
+	cache := flag.Uint64("cache-bytes", 0, "posting cache budget in bytes for the measured reader")
 	dense := flag.Bool("dense", false, "measure the dense Boolean query suite on the same indexes")
+	mix := flag.Bool("mix", false, "build or measure the independent mixed-frequency indexes")
+	shuffle := flag.Bool("shuffle", false, "build a second mix corpus with new seeds and shuffled deletion targets")
 	flag.Parse()
-	if *root == "" || *n < 1000 || min(*rounds, *parallel, *workers) < 1 ||
-		*buildAll && *layout != "" || !*buildAll && layouts[*layout] == nil {
+	names := []string{"ordered", "permuted", "prefix"}
+	if *mix {
+		names = []string{"short", "long", "churn"}
+	}
+	if *root == "" || *n < 1000 || min(*rounds, *parallel, *workers) < 1 || *dense && *mix ||
+		*shuffle && (!*buildAll || !*mix) || *buildAll && *layout != "" || !*buildAll && !slices.Contains(names, *layout) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	if *buildAll {
 		check(os.Mkdir(*root, 0700))
-		for _, name := range []string{"ordered", "permuted", "prefix"} {
-			build(filepath.Join(*root, name), name, *n)
+		for _, name := range names {
+			build(filepath.Join(*root, name), name, *n, *shuffle)
 		}
 		return
 	}
-	benchmark(filepath.Join(*root, *layout), *layout, *rounds, *workers, *parallel, *dense)
+	benchmark(filepath.Join(*root, *layout), *layout, *rounds, *workers, *parallel, *dense, *cache)
 }
 
 func fingerprint(path string) string {
@@ -102,6 +109,9 @@ type report struct {
 	Workers  int      `json:"workers"`
 	First    int64    `json:"first_tie_asc_ns,omitempty"`
 	Dense    int64    `json:"first_dense_ns,omitempty"`
+	Mix      int64    `json:"first_mix_ns,omitempty"`
+	Budget   uint64   `json:"cache_budget_bytes,omitempty"`
+	Used     *uint64  `json:"cache_used_bytes,omitempty"`
 	Elapsed  int64    `json:"elapsed_ns"`
 	QPS      float64  `json:"qps"`
 	Bytes    float64  `json:"bytes_per_op"`
@@ -109,9 +119,17 @@ type report struct {
 	Cases    []sample `json:"cases"`
 }
 
-func benchmark(path, layout string, rounds, workers, parallel int, dense bool) {
+func benchmark(path, layout string, rounds, workers, parallel int, dense bool, cache uint64) {
 	cfg := bluge.DefaultConfig(path)
-	r, err := bluge.OpenReader(cfg.WithSearchParallelism(parallel))
+	measured := cfg.WithSearchParallelism(parallel)
+	if cache > 0 {
+		opt, ok := any(measured).(interface{ WithPostingCacheBytes(uint64) bluge.Config })
+		if !ok {
+			panic("this version does not support -cache-bytes")
+		}
+		measured = opt.WithPostingCacheBytes(cache)
+	}
+	r, err := bluge.OpenReader(measured)
 	check(err)
 	defer func() { check(r.Close()) }()
 	cfg.DefaultSimilarity = ordinary{cfg.DefaultSimilarity}
@@ -125,6 +143,8 @@ func benchmark(path, layout string, rounds, workers, parallel int, dense bool) {
 	suite, firstNS := cases, &info.First
 	if dense {
 		suite, firstNS = denseCases, &info.Dense
+	} else if mixLayouts[layout] != nil {
+		suite, firstNS = mixCases, &info.Mix
 	}
 	qs := suite()
 	want := make([]page, len(qs))
@@ -147,6 +167,16 @@ func benchmark(path, layout string, rounds, workers, parallel int, dense bool) {
 	}
 	first.verify(qs[0], want[0])
 	info.Segments = p.segments
+	if cache > 0 {
+		if p.cache == nil {
+			panic("posting cache statistics unavailable")
+		}
+		used := p.cache.PostingCacheBytes()
+		if used > cache {
+			panic("posting cache exceeded its budget")
+		}
+		info.Budget, info.Used = cache, &used
+	}
 	measure(r, qs, want, info, 1, rounds)
 	if workers > 1 {
 		measure(r, qs, want, info, workers, rounds)

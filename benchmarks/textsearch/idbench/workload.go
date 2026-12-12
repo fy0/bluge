@@ -20,12 +20,16 @@ var layouts = map[string][]int{
 	"prefix":   {11, 5, 23, 2, 17, 36, 6},
 }
 
-func build(path, layout string, n int) {
+func build(path, layout string, n int, shuffle bool) {
 	opts := mergeplan.DefaultMergePlanOptions
 	opts.CalcBudget = func(int64, int64, *mergeplan.Options) int { return 100 }
 	w, err := bluge.OpenWriter(bluge.DefaultConfig(path).WithMergePlanOptions(opts))
 	check(err)
 	defer func() { check(w.Close()) }()
+	if mixLayouts[layout] != nil {
+		buildMix(w, layout, n, shuffle)
+		return
+	}
 	perm := rand.New(rand.NewPCG(0xea8d2b63, 0xc67ac192)).Perm(n)
 	key := func(i int) string {
 		switch layout {
