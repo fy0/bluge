@@ -255,3 +255,29 @@ func BenchmarkSearchSplit(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkMixedPostings combines one short list (101 hits across eight
+// segments) with a long one (50,000 hits). Also works on the serial baseline.
+func BenchmarkMixedPostings(b *testing.B) {
+	r, _ := scalingReaders(b)
+	cfg := r.config
+	for _, minimum := range []int{1, 2} {
+		q := NewMatchQuery("common rare").SetField("body").SetMinShould(minimum)
+		req := NewTopNSearch(10, q).SortBy([]string{"-_score", "_id"}).WithStandardAggregations()
+		r.config.DefaultSimilarity = noImpactSimilarity{cfg.DefaultSimilarity}
+		want := scalingSearch(r, req)
+		r.config = cfg
+		b.Run(fmt.Sprintf("min%d", minimum), func(b *testing.B) {
+			if got := scalingSearch(r, req); got != want {
+				b.Fatalf("got %+v, want %+v", got, want)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if scalingSearch(r, req) != want {
+					b.Fatal("mixed postings mismatch")
+				}
+			}
+		})
+	}
+}

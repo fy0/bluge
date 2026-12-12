@@ -1,5 +1,9 @@
 # Resident text search comparison
 
+The [parallel search report](../../docs/parallel-search-20261212.md) covers
+batched decoding, mixed short and long lists, Chinese notes and a
+[fixed workload](holdout/README.md) with skewed segments and deletions.
+
 The [search scaling report](../../docs/search-scaling-20261212.md) measures
 short postings, allocations and concurrent queries. It also compares two
 experimental approaches, running one query across segments and storing
@@ -26,6 +30,13 @@ also came from different measurement dates.
 Use `-notes` to run the [Chinese notes experiment](zhnotes/README.md).
 The 207 synthetic documents, 60 queries and relevance labels are in this
 module. No external checkout or download is needed for that workload.
+
+Add `-parallel 4` to measure an additional `standard-p4` row on the same
+snapshot immediately after each serial `standard` row. The runner checks
+the exact count and ordered IDs against the serial results. The extra
+`partitions` column reports the number of partitions used by the final
+search, or zero for serial collection. Without this flag the CSV schema
+stays unchanged.
 
 From this directory, use Go 1.24.6 or later. The nested module pins Bleve
 v2.5.7 and uses the local Bluge checkout. The root module has no additional

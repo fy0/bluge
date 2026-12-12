@@ -70,6 +70,12 @@ The [text search comparison](benchmarks/textsearch/README.md) measures how
 Boolean queries, exact totals, weighted fields and ID tie-breaking change
 this result against Bleve v2.5.7.
 
+For large, multi-segment BM25 queries, `bluge.DefaultConfig(path).WithSearchParallelism(4)`
+allows up to four workers per eligible query, including the caller. The default
+is serial. Measure tail latency at your expected request concurrency before
+enabling it. See the [parallel search report](docs/parallel-search-20261212.md)
+for the Chinese notes comparison, fallback conditions and mixed-load results.
+
 #### Improvement Ratios
 
 Official Bluge is normalized to 100%. Query time uses the fresh lifecycle.

@@ -31,6 +31,7 @@ var (
 	canonical = flag.Bool("canonical", false, "use canonical BM25 in Bluge instead of Bleve-compatible BM25")
 	location  = flag.String("location", "", "query an existing README Bluge index read-only instead of building synthetic indexes")
 	notes     = flag.Bool("notes", false, "use the Chinese notes and 60 graded queries in zhnotes")
+	parallel  = flag.Int("parallel", 1, "also measure standard aggregations with up to this many Bluge workers")
 )
 
 func check(err error) {
@@ -98,6 +99,7 @@ type request struct {
 	*bluge.TopNSearch
 	c        *collector.TopNCollector
 	segments int
+	workers  int
 }
 
 func (r *request) Collector() search.Collector {
@@ -108,6 +110,13 @@ func (r *request) Collector() search.Collector {
 func (r *request) Searcher(i search.Reader, cfg bluge.Config) (search.Searcher, error) {
 	if r.segments == 0 {
 		r.segments = len(i.(*index.Snapshot).Segments())
+	}
+	if r.workers > 1 {
+		p, ok := any(cfg).(interface{ WithSearchParallelism(int) bluge.Config })
+		if !ok {
+			panic("this Bluge revision cannot parallelize searches")
+		}
+		cfg = p.WithSearchParallelism(r.workers)
 	}
 	return r.TopNSearch.Searcher(i, cfg)
 }
@@ -136,8 +145,18 @@ func measure(name string, run func() result, req *request) result {
 		scored = req.c.ScoredCandidates()
 		candidates = req.c.TotalCandidates()
 	}
-	fmt.Printf("%s,%d,%d,%d,%d,%.4f,%.4f\n", name, segments, first.total, scored, candidates,
+	fmt.Printf("%s,%d,%d,%d,%d,%.4f,%.4f", name, segments, first.total, scored, candidates,
 		times[(*rounds-1)/2], times[(*rounds*95-1)/100])
+	if *parallel > 1 {
+		partitions := 0
+		if req != nil {
+			if stats, ok := any(req.c).(interface{ Partitions() int }); ok {
+				partitions = stats.Partitions()
+			}
+		}
+		fmt.Printf(",%d", partitions)
+	}
+	fmt.Println()
 	return first
 }
 
@@ -193,6 +212,13 @@ func compare(name string, bq bluge.Query, vq query.Query, readers map[string]*bl
 			basic := measure(key+","+mode+",off", run, req)
 			req.WithStandardAggregations()
 			exact := measure(key+","+mode+",standard", run, req)
+			if *parallel > 1 {
+				req.workers = *parallel
+				parallelResult := measure(fmt.Sprintf("%s,%s,standard-p%d", key, mode, *parallel), run, req)
+				if parallelResult.total != exact.total || !slices.Equal(parallelResult.ids, exact.ids) {
+					panic("parallel mismatch: " + key)
+				}
+			}
 			if !slices.Equal(basic.ids, exact.ids) || len(exact.ids) != min(*top, int(exact.total)) ||
 				(bv != nil && exact.total != expected) {
 				panic(fmt.Sprintf("%s %s mismatch: Bluge %+v / %+v, Bleve total %d", key, mode, basic, exact, expected))
@@ -211,10 +237,14 @@ func main() {
 	if *notes && (*location != "" || *docs < 207) {
 		panic("-notes requires at least 207 documents and cannot be combined with -location")
 	}
-	if min(*rounds, *docs, *batch, *top) < 1 {
+	if min(*rounds, *docs, *batch, *top, *parallel) < 1 {
 		panic("all numeric arguments must be positive")
 	}
-	fmt.Println("query,fields,id,engine,aggregations,bluge_segments,total,raw_scored,raw_postings,p50_ms,p95_ms")
+	header := "query,fields,id,engine,aggregations,bluge_segments,total,raw_scored,raw_postings,p50_ms,p95_ms"
+	if *parallel > 1 {
+		header += ",partitions"
+	}
+	fmt.Println(header)
 	if *location != "" {
 		r, err := bluge.OpenReader(bluge.DefaultConfig(*location))
 		check(err)
