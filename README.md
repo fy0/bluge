@@ -64,6 +64,12 @@ warm-up process. Other engines retain their July 2026 baselines.
 | Final index size | **303.45 MiB average** | 475.40 MiB | 536.47 MiB |
 | Release `.exe` size | **4.60 MiB / 4,819,456 bytes** | **4.60 MiB / 4,819,456 bytes** | 10.67 MiB / 11,192,320 bytes |
 
+The resident result depends on how many postings Block-Max can skip.
+Replaying the October index scored 1,979 of 287,959 matches for `LOCATION`.
+The [text search comparison](benchmarks/textsearch/README.md) measures how
+Boolean queries, exact totals, weighted fields and ID tie-breaking change
+this result against Bleve v2.5.7.
+
 #### Improvement Ratios
 
 Official Bluge is normalized to 100%. Query time uses the fresh lifecycle.

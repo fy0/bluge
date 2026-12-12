@@ -1,0 +1,5 @@
+query,fields,id,engine,aggregations,bluge_segments,total,raw_scored,raw_postings,p50_ms,p95_ms
+location,body,false,open,off,20,0,1979,287959,1.6117,1.7105
+location,body,false,open,standard,20,287959,0,0,31.3079,33.1502
+location,body,true,open,off,20,0,0,0,167.4661,390.6636
+location,body,true,open,standard,20,287959,0,0,429.9087,554.7261
