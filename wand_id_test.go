@@ -197,3 +197,51 @@ func TestRawTopNIDTiesAndSkipping(t *testing.T) {
 		}
 	}
 }
+
+func TestRawTopNShortLists(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	w, err := OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for part := range 3 {
+		b := NewBatch()
+		for j := range 21 {
+			id := fmt.Sprintf("%03d", 100-part*21-j)
+			body := "rare"
+			if j%3 == 0 {
+				body += " other"
+			}
+			b.Insert(NewDocument(id).AddField(NewTextField("body", body)))
+		}
+		if err := w.Batch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Delete(Identifier("097")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, sim := range []search.Similarity{similarity.NewBM25Similarity(), similarity.NewBleveBM25Similarity()} {
+		cfg.DefaultSimilarity = sim
+		baseline := cfg
+		baseline.DefaultSimilarity = noImpactSimilarity{sim}
+		for _, order := range [][]string{{"-_score"}, {"-_score", "_id"}, {"-_score", "-_id"}} {
+			for _, from := range []int{0, 4, 61, 62} {
+				req := NewTopNSearch(10, NewTermQuery("rare").SetField("body")).SetFrom(from).SortBy(order).WithStandardAggregations()
+				want, full, _ := collectRankedHits(t, r, baseline, req)
+				got, stats, c := collectRankedHits(t, r, cfg, req)
+				if c.TotalCandidates() != 62 || c.ScoredCandidates() != 62 || stats.Count() != 62 || !stats.CountIsExact() || !reflect.DeepEqual(got, want) || stats.Metric("max_score") != full.Metric("max_score") {
+					t.Fatalf("order %v from %d, count %d, got %v, want %v", order, from, stats.Count(), got, want)
+				}
+			}
+		}
+	}
+}

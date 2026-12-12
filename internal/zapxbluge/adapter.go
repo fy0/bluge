@@ -173,7 +173,7 @@ func (s *segmentAdapter) CollectionStats(field string) (blugeseg.CollectionStats
 	if !ok {
 		return &collectionStats{}, nil
 	}
-	dict, err := s.inner.Dictionary(field)
+	cardinality, err := s.inner.DictionaryCardinality(field)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func (s *segmentAdapter) CollectionStats(field string) (blugeseg.CollectionStats
 		totalDocCount:    s.inner.Count(),
 		docCount:         documentCount,
 		sumTotalTermFreq: sumTotalTermFrequency,
-		uniqueTermCount:  uint64(dict.Cardinality()),
+		uniqueTermCount:  uint64(cardinality),
 	}, nil
 }
 
@@ -312,12 +312,13 @@ type postingsListAdapter struct {
 
 func (p *postingsListAdapter) Iterator(includeFreq, includeNorm, includeLocations bool,
 	prealloc blugeseg.PostingsIterator) (blugeseg.PostingsIterator, error) {
-	var innerPrealloc scorchseg.PostingsIterator
-	if itr, ok := prealloc.(*postingsIteratorAdapter); ok {
-		innerPrealloc = itr.inner
+	itr, ok := prealloc.(*postingsIteratorAdapter)
+	if !ok {
+		itr = &postingsIteratorAdapter{}
 	}
-	inner := p.inner.Iterator(includeFreq, includeNorm, includeLocations, innerPrealloc)
-	return &postingsIteratorAdapter{inner: inner.(*zapxtext.PostingsIterator), count: p.inner.Count()}, nil
+	inner := p.inner.Iterator(includeFreq, includeNorm, includeLocations, itr.inner)
+	*itr = postingsIteratorAdapter{inner: inner.(*zapxtext.PostingsIterator), count: p.inner.Count()}
+	return itr, nil
 }
 
 func (p *postingsListAdapter) Size() int {

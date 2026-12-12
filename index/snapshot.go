@@ -44,18 +44,19 @@ type asyncSegmentResult struct {
 }
 
 type Snapshot struct {
-	parent  *Writer
-	segment []*segmentSnapshot
-	offsets []uint64
-	epoch   uint64
-	size    int
-	creator string
+	parent     *Writer
+	segment    []*segmentSnapshot
+	offsets    []uint64
+	epoch      uint64
+	size       int
+	creator    string
+	standalone bool // OpenReader has no writer root to compare against.
 
 	m    sync.Mutex // Protects the fields that follow.
 	refs int64
 
-	m2        sync.Mutex                     // Protects the fields that follow.
-	fieldTFRs map[string][]*postingsIterator // keyed by field, recycled TFR's
+	poolMu sync.Mutex
+	idle   []*postingsIterator
 }
 
 func (i *Snapshot) Epoch() uint64 { return i.epoch }
@@ -649,24 +650,26 @@ func (i *Snapshot) PostingsIterator(term []byte, field string, includeFreq,
 	return rv, nil
 }
 
-func (i *Snapshot) allocPostingsIterator(field string) (tfr *postingsIterator) {
-	i.m2.Lock()
-	if i.fieldTFRs != nil {
-		tfrs := i.fieldTFRs[field]
-		last := len(tfrs) - 1
-		if last >= 0 {
-			tfr = tfrs[last]
-			tfrs[last] = nil
-			i.fieldTFRs[field] = tfrs[:last]
-			i.m2.Unlock()
-			return
+func (i *Snapshot) allocPostingsIterator(field string) *postingsIterator {
+	i.poolMu.Lock()
+	defer i.poolMu.Unlock()
+	// Prefer the most recently returned decoder. Dictionaries belong to one
+	// field and must never be reused for a different one.
+	last := len(i.idle) - 1
+	for j := last; j >= 0; j-- {
+		if it := i.idle[j]; it.field == field {
+			i.idle[j], i.idle[last] = i.idle[last], nil
+			i.idle = i.idle[:last]
+			return it
 		}
 	}
-	i.m2.Unlock()
-	return &postingsIterator{
-		recycle: true,
-	}
+	return &postingsIterator{recycle: true}
 }
+
+// Bound retention after spikes in query width or concurrency. Every idle
+// iterator holds dictionaries and decoders for all segments in this snapshot.
+const maxPooledIterators = 64
+const maxPooledSegmentIterators = 1024
 
 func (i *Snapshot) recyclePostingsIterator(tfr *postingsIterator) {
 	if !tfr.recycle {
@@ -677,17 +680,23 @@ func (i *Snapshot) recyclePostingsIterator(tfr *postingsIterator) {
 		return
 	}
 
-	if i.epoch != i.parent.currentEpoch() {
-		// if we're not the current root (mutations happened), don't bother recycling
-		return
+	if !i.standalone {
+		i.parent.rootLock.RLock()
+		current := i == i.parent.root
+		i.parent.rootLock.RUnlock()
+		if !current {
+			return
+		}
 	}
 
-	i.m2.Lock()
-	if i.fieldTFRs == nil {
-		i.fieldTFRs = map[string][]*postingsIterator{}
+	tfr.term = nil
+	tfr.currPosting = nil
+	i.poolMu.Lock()
+	defer i.poolMu.Unlock()
+	if len(i.idle) >= maxPooledIterators || (len(i.idle)+1)*len(i.segment) > maxPooledSegmentIterators {
+		return
 	}
-	i.fieldTFRs[tfr.field] = append(i.fieldTFRs[tfr.field], tfr)
-	i.m2.Unlock()
+	i.idle = append(i.idle, tfr)
 }
 
 func (i *Snapshot) unadornedPostingsIterator(

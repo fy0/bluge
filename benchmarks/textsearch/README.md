@@ -1,5 +1,10 @@
 # Resident text search comparison
 
+The [search scaling report](../../docs/search-scaling-20261212.md) measures
+short postings, allocations and concurrent queries. It also compares two
+experimental approaches, running one query across segments and storing
+frequency and field length in separate byte columns.
+
 The [dense query report](../../docs/dense-topn-20261212.md) compares the
 current ID cache and batched Boolean evaluation with `e5c8b40` and Bleve
 v2.5.7. It includes exact totals, low-frequency cases, and both reader modes.

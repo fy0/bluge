@@ -29,6 +29,7 @@ import (
 	index "github.com/blevesearch/bleve_index_api"
 	mmap "github.com/blevesearch/mmap-go"
 	segment "github.com/blevesearch/scorch_segment_api/v2"
+	"github.com/blevesearch/vellum"
 
 	"github.com/fy0/bluge/internal/blugeidx"
 )
@@ -313,34 +314,46 @@ func (sb *SegmentBase) Dictionary(field string) (segment.TermDictionary, error) 
 	return dict, err
 }
 
-func (sb *SegmentBase) dictionary(field string) (rv *Dictionary, err error) {
+// DictionaryCardinality reads the shared FST without constructing a mutable
+// vellum reader just to obtain the field statistics for BM25.
+func (sb *SegmentBase) DictionaryCardinality(field string) (int, error) {
+	fst, _, err := sb.dictionaryFST(field)
+	if fst == nil || err != nil {
+		return 0, err
+	}
+	return fst.Len(), nil
+}
+
+func (sb *SegmentBase) dictionaryFST(field string) (*vellum.FST, uint64, error) {
 	fieldIDPlus1 := sb.fieldsMap[field]
 	if fieldIDPlus1 == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	pos := sb.fieldsSectionsMap[fieldIDPlus1-1][SectionInvertedTextIndex]
-	if pos > 0 {
-		rv = &Dictionary{
-			sb:      sb,
-			field:   field,
-			fieldID: fieldIDPlus1 - 1,
-		}
-		dictLoc, err := sb.dictionaryLocation(pos)
-		if err != nil {
-			return nil, fmt.Errorf("dictionary for field %s: %w", field, err)
-		}
-		fst, bytesRead, err := sb.invIndexCache.loadOrCreate(rv.fieldID, sb.mem[dictLoc:])
-		if err != nil {
-			return nil, fmt.Errorf("dictionary for field %s err: %v", field, err)
-		}
-		rv.fst = fst
-		rv.fstReader, err = rv.fst.Reader()
-		if err != nil {
-			return nil, fmt.Errorf("dictionary for field %s, vellum reader err: %v", field, err)
-		}
-		rv.bytesRead += bytesRead
+	if pos == 0 {
+		return nil, 0, nil
 	}
+	dictLoc, err := sb.dictionaryLocation(pos)
+	if err != nil {
+		return nil, 0, fmt.Errorf("dictionary for field %s: %w", field, err)
+	}
+	fst, n, err := sb.invIndexCache.loadOrCreate(fieldIDPlus1-1, sb.mem[dictLoc:])
+	if err != nil {
+		return nil, 0, fmt.Errorf("dictionary for field %s: %w", field, err)
+	}
+	return fst, n, nil
+}
 
+func (sb *SegmentBase) dictionary(field string) (*Dictionary, error) {
+	fst, n, err := sb.dictionaryFST(field)
+	if err != nil || fst == nil {
+		return nil, err
+	}
+	rv := &Dictionary{sb: sb, field: field, fieldID: sb.fieldsMap[field] - 1, fst: fst, bytesRead: n}
+	rv.fstReader, err = fst.Reader()
+	if err != nil {
+		return nil, fmt.Errorf("dictionary for field %s, vellum reader err: %w", field, err)
+	}
 	return rv, nil
 }
 

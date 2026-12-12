@@ -574,6 +574,7 @@ func OpenReader(config Config) (*Snapshot, error) {
 	for {
 		snapshot, err := parent.loadSnapshot(epoch)
 		if err == nil {
+			snapshot.standalone = true
 			return snapshot, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) && !fsatomic.ReadConflict(err) {

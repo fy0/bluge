@@ -90,7 +90,7 @@ func (o SortOrder) IsScoreThenID() bool {
 		return false
 	}
 	id, ok := missing.primary.(FieldSource)
-	return ok && id == "_id"
+	return ok && id == documentIDField
 }
 
 func (o SortOrder) CompareScore(i, j *DocumentMatch) int {

@@ -67,3 +67,27 @@ func TestDocumentMatchPool(t *testing.T) {
 		t.Fatalf("expected avail cap mpore than 10, got %d", cap(dmp.avail))
 	}
 }
+
+func TestDocumentMatchIDValues(t *testing.T) {
+	p := NewDocumentMatchPool(1, 2)
+	m := p.Get()
+	m.addDocValue("_id", []byte("one"))
+	if m.docValues != nil {
+		t.Fatal("ID-only sort allocated a field map")
+	}
+	m.addDocValue("name", []byte("other"))
+	m.addDocValue("_id", []byte("two"))
+	ids := m.DocValues("_id")
+	if len(ids) != 2 || string(ids[0]) != "one" || string(ids[1]) != "two" || string(m.DocValues("name")[0]) != "other" {
+		t.Fatalf("unexpected document values: %q, %q", ids, m.DocValues("name"))
+	}
+	p.Put(m)
+	m = p.Get()
+	if m.DocValues("_id") != nil || m.DocValues("name") != nil {
+		t.Fatal("previous document values leaked")
+	}
+	m.addDocValue("_id", []byte("three"))
+	if string(ids[0]) != "one" {
+		t.Fatal("retained ID mutated after reuse")
+	}
+}

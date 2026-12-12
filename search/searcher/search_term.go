@@ -185,7 +185,7 @@ func (s *TermSearcher) RawTopNWithOptions(ctx context.Context, searchContext *se
 		context: searchContext}
 	blockReader, ok := s.reader.(segment.ImpactPostingsIterator)
 	blockScorer, scorerOK := s.scorer.(impactScorer)
-	if !ok || !scorerOK || !blockReader.HasImpacts() || s.options.Explain ||
+	if !ok || !scorerOK || s.options.Explain ||
 		s.options.IncludeTermVectors || s.options.Score == optionScoringNone {
 		return state.result, false, nil
 	}
@@ -195,6 +195,18 @@ func (s *TermSearcher) RawTopNWithOptions(ctx context.Context, searchContext *se
 	state.result.MatchCount = state.result.TotalCandidates
 	if opts.Size <= 0 {
 		return state.result, true, nil
+	}
+	// Short lists omit the impact table. They still support exact collection
+	// from raw postings, without allocating a match for every losing score.
+	if !blockReader.HasImpacts() {
+		first, err := s.reader.Next()
+		if err != nil || first == nil {
+			return state.result, true, err
+		}
+		if _, err := s.collectRawBlock(ctx, &state, first, 0, math.MaxUint64); err != nil {
+			return state.result, true, err
+		}
+		return state.finish(), true, nil
 	}
 	var posting segment.Posting
 	var target, visited uint64

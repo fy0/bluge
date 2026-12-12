@@ -230,9 +230,10 @@ func (i *postingsIterator) AdvanceShallow(number uint64) (
 }
 
 func (i *postingsIterator) Close() error {
-	if i.snapshot != nil {
-		atomic.AddUint64(&i.snapshot.parent.stats.TotTermSearchersFinished, uint64(1))
-		i.snapshot.recyclePostingsIterator(i)
+	if snapshot := i.snapshot; snapshot != nil {
+		i.snapshot = nil
+		atomic.AddUint64(&snapshot.parent.stats.TotTermSearchersFinished, uint64(1))
+		snapshot.recyclePostingsIterator(i)
 	}
 	return nil
 }

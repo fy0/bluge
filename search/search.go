@@ -84,6 +84,8 @@ type FieldTermLocation struct {
 
 type FieldFragmentMap map[string][]string
 
+const documentIDField = "_id"
+
 type DocumentMatch struct {
 	reader      MatchReader
 	Number      uint64
@@ -93,6 +95,9 @@ type DocumentMatch struct {
 	SortValue   [][]byte
 
 	docValues map[string][][]byte
+	// Sorting by score and ID needs no field map. Preserve multiple values
+	// and the same ownership rules as other DocValues.
+	idValues [][]byte
 
 	// used to maintain natural index order
 	HitNumber int
@@ -109,6 +114,10 @@ func (dm *DocumentMatch) SetReader(r MatchReader) {
 }
 
 func (dm *DocumentMatch) addDocValue(name string, value []byte) {
+	if name == documentIDField {
+		dm.idValues = append(dm.idValues, value)
+		return
+	}
 	if dm.docValues == nil {
 		dm.docValues = make(map[string][][]byte)
 	}
@@ -125,6 +134,9 @@ func (dm *DocumentMatch) LoadDocumentValues(ctx *Context, fields []string) error
 }
 
 func (dm *DocumentMatch) DocValues(field string) [][]byte {
+	if field == documentIDField {
+		return dm.idValues
+	}
 	if dm.docValues != nil {
 		return dm.docValues[field]
 	}

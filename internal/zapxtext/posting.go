@@ -431,7 +431,8 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
 		return 1, i.normBits1Hit, false, nil
 	}
 
-	// Small frequencies and short fields are both single-byte varints.
+	// Small frequencies and fields shorter than 16384 tokens occupy two
+	// or three bytes together. Longer varints still use the checked decoder.
 	// A zero frequency has no following norm and must use the regular path.
 	r := i.freqNormReader.r
 	if r.C+1 < len(r.S) {
@@ -439,6 +440,11 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
 		if f >= 2 && (f|norm) < 128 {
 			r.C += 2
 			return uint64(f >> 1), uint64(norm), f&1 != 0, nil
+		}
+		if f >= 2 && f < 128 && r.C+2 < len(r.S) && r.S[r.C+2] < 128 {
+			n := uint64(norm&127) | uint64(r.S[r.C+2])<<7
+			r.C += 3
+			return uint64(f >> 1), n, f&1 != 0, nil
 		}
 	}
 

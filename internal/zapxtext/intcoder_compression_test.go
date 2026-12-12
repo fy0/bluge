@@ -168,3 +168,29 @@ func TestChunkedIntCoderReleasesLargeBuffers(t *testing.T) {
 	}
 	checkIntChunks(t, output.Bytes(), [][]byte{{42}})
 }
+
+func TestFreqNormSizesAndTruncation(t *testing.T) {
+	for _, freq := range []uint64{0, 1, 63, 64, 128} {
+		for _, norm := range []uint64{0, 1, 127, 128, 129, 16383, 16384, 1<<32 - 1} {
+			for _, locs := range []bool{true, false} {
+				data := binary.AppendUvarint(nil, encodeFreqHasLocs(freq, locs))
+				if freq != 0 {
+					data = binary.AppendUvarint(data, norm)
+				}
+				r := newMemUvarintReader(nil)
+				it := PostingsIterator{freqNormReader: &chunkedIntDecoder{r: r}}
+				for end := 0; end < len(data); end++ {
+					r.Reset(data[:end])
+					if _, _, _, err := it.readFreqNormHasLocs(); err == nil {
+						t.Fatalf("accepted truncated %x", data[:end])
+					}
+				}
+				r.Reset(append(data, 2, 1))
+				f, n, l, err := it.readFreqNormHasLocs()
+				if err != nil || f != freq || l != locs || n != 0 && freq == 0 || n != norm && freq != 0 || r.Len() != 2 {
+					t.Fatalf("encoded %x, got %d %d %t, %d remaining, %v", data, f, n, l, r.Len(), err)
+				}
+			}
+		}
+	}
+}
