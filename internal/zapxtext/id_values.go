@@ -12,6 +12,9 @@ import (
 
 	index "github.com/blevesearch/bleve_index_api"
 	"github.com/golang/snappy"
+
+	"github.com/fy0/bluge/internal/blugeidx"
+	"github.com/fy0/bluge/internal/idblock"
 )
 
 // Sort candidates tend to touch many different chunks, often only once per
@@ -25,10 +28,41 @@ type idValueCache struct {
 }
 
 type idValueBlock struct {
-	once    sync.Once
-	offsets []uint16
-	data    []byte
-	err     error
+	once     sync.Once
+	offsets  []uint16
+	data     []byte
+	err      error
+	sortOnce sync.Once
+	sortable bool
+	keys     idblock.Block
+}
+
+// IDSortBlock is only used on score ties. Build the secondary bounds once,
+// without making sparse, ordinary DocValues lookups scan every row.
+func (sb *SegmentBase) IDSortBlock(num uint64) (*idblock.Block, uint64, uint64, error) {
+	if sb.idValues == nil || num >= sb.numDocs {
+		return nil, 0, sb.numDocs, nil
+	}
+	chunk := num / docValueChunkSize
+	start := chunk * docValueChunkSize
+	end := min(start+docValueChunkSize, sb.numDocs)
+	b := &sb.idValues.blocks[chunk]
+	b.once.Do(func() {
+		field := sb.fieldsMap[blugeidx.IDFieldName] - 1
+		reader := sb.fieldDvReaders[SectionInvertedTextIndex][field]
+		var local docValueReader
+		b.err = sb.idValues.load(b, sb, reader.cloneInto(&local), chunk)
+	})
+	if b.err != nil || b.offsets == nil {
+		return nil, start, end, b.err
+	}
+	b.sortOnce.Do(func() {
+		b.sortable = b.keys.Init(b.data, b.offsets, index.DocValueTermSeparator)
+	})
+	if !b.sortable {
+		return nil, start, end, nil
+	}
+	return &b.keys, start, end, nil
 }
 
 func newIDValueCache(docs uint64, blocks int) *idValueCache {

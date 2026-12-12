@@ -75,3 +75,10 @@ func (c *collectStoreSlice) Final(skip int, fixup collectorFixup) (search.Docume
 func (c *collectStoreSlice) len() int {
 	return len(c.slice)
 }
+
+func (c *collectStoreSlice) worstIfFull(size int) *search.DocumentMatch {
+	if size > 0 && len(c.slice) == size {
+		return c.slice[size-1]
+	}
+	return nil
+}

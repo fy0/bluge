@@ -198,6 +198,9 @@ func mergePartitions(parts []search.RawTopNResult, opts search.RawTopNOptions) s
 		out.MatchCount += part.MatchCount
 		out.ScoredCandidates += part.ScoredCandidates
 		out.TotalCandidates += part.TotalCandidates
+		out.IDComparisons += part.IDComparisons
+		out.IDBlocksSkipped += part.IDBlocksSkipped
+		out.IDValuesLoaded += part.IDValuesLoaded
 		out.Matches = append(out.Matches, part.Matches...)
 	}
 	// Keep the same tie breaker as each local heap, including the uint64

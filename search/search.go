@@ -282,6 +282,9 @@ type RawTopNResult struct {
 	TotalCandidates  uint64
 	MatchCount       uint64 // Distinct live hits, possibly partial once CountThreshold is exceeded.
 	Partitions       int    // Zero for serial collection.
+	IDComparisons    uint64 // Tie candidates compared directly with the worst retained ID.
+	IDBlocksSkipped  uint64 // Blocks ruled out by ID ranges after a score tie.
+	IDValuesLoaded   uint64 // Full ID DocValues visits for Raw Top-N.
 }
 
 // RawTopNProvider is an optional fast path used only by compatible collectors.

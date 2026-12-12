@@ -17,6 +17,7 @@ import (
 	scorchseg "github.com/blevesearch/scorch_segment_api/v2"
 
 	"github.com/fy0/bluge/internal/blugeidx"
+	"github.com/fy0/bluge/internal/idblock"
 	zapxtext "github.com/fy0/bluge/internal/zapxtext"
 	blugeseg "github.com/fy0/bluge/segment"
 )
@@ -81,6 +82,10 @@ func Load(data *blugeseg.Data) (blugeseg.Segment, error) {
 
 type segmentAdapter struct {
 	inner *zapxtext.SegmentBase
+}
+
+func (s *segmentAdapter) IDSortBlock(num uint64) (*idblock.Block, uint64, uint64, error) {
+	return s.inner.IDSortBlock(num)
 }
 
 func (s *segmentAdapter) Dictionary(field string) (blugeseg.Dictionary, error) {

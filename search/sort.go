@@ -107,6 +107,9 @@ func (o SortOrder) IsScoreThenID() bool {
 	return ok && id == documentIDField
 }
 
+// IDDescending reports the tie direction for an order recognized by IsScoreThenID.
+func (o SortOrder) IDDescending() bool { return o[1].desc }
+
 func (o SortOrder) CompareScore(i, j *DocumentMatch) int {
 	if i.Score > j.Score {
 		return -1

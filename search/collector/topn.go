@@ -27,6 +27,7 @@ type collectorStore interface {
 	// the last element is removed and returned.  If the size has not been
 	// exceeded, nil is returned.
 	AddNotExceedingSize(doc *search.DocumentMatch, size int) *search.DocumentMatch
+	worstIfFull(size int) *search.DocumentMatch
 
 	Final(skip int, fixup collectorFixup) (search.DocumentMatchCollection, error)
 }
@@ -52,12 +53,15 @@ type TopNCollector struct {
 
 	neededFields []string
 
-	lowestMatchOutsideResults *search.DocumentMatch
-	searchAfter               *search.DocumentMatch
-	scoreSort                 bool
-	scoredCandidates          uint64
-	totalCandidates           uint64
-	partitions                int
+	worst            *search.DocumentMatch
+	searchAfter      *search.DocumentMatch
+	scoreSort        bool
+	scoredCandidates uint64
+	totalCandidates  uint64
+	partitions       int
+	idComparisons    uint64
+	idBlocksSkipped  uint64
+	idValuesLoaded   uint64
 }
 
 // CheckDoneEvery controls how frequently we check the context deadline
@@ -144,6 +148,15 @@ func (hc *TopNCollector) TotalCandidates() uint64 { return hc.totalCandidates }
 // Partitions reports the number of parallel partitions used, or zero for serial searches.
 func (hc *TopNCollector) Partitions() int { return hc.partitions }
 
+// IDComparisons counts direct ID comparisons against the Raw Top-N threshold.
+func (hc *TopNCollector) IDComparisons() uint64 { return hc.idComparisons }
+
+// IDBlocksSkipped counts Raw Top-N blocks ruled out by the ID bounds.
+func (hc *TopNCollector) IDBlocksSkipped() uint64 { return hc.idBlocksSkipped }
+
+// IDValuesLoaded counts full ID DocValues visits made by Raw Top-N.
+func (hc *TopNCollector) IDValuesLoaded() uint64 { return hc.idValuesLoaded }
+
 // Collect goes to the index to find the matching documents
 func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 	searcher search.Collectible) (search.DocumentMatchIterator, error) {
@@ -181,7 +194,7 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 
 	var hitNumber int
 	maxScore := math.Inf(-1)
-	scoreFirst := perHit == nil && len(hc.sort) > 1 && hc.sort[:1].IsScoreDescending()
+	cutoff := hc.scoreCutoff(perHit)
 	next, err = searcher.Next(searchContext)
 	for err == nil && next != nil {
 		if hitNumber%CheckDoneEvery == 0 {
@@ -198,9 +211,9 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 			maxScore = next.Score
 		}
 
-		// Ties still need every sort key. A strictly lower score can never
-		// overtake an already rejected hit, even with a better secondary key.
-		if scoreFirst && hc.lowestMatchOutsideResults != nil && next.Score < hc.lowestMatchOutsideResults.Score {
+		if reject, cause := cutoff.reject(next, hc.worst); cause != nil {
+			return nil, cause
+		} else if reject {
 			searchContext.DocumentMatchPool.Put(next)
 		} else if err = hc.collectSingle(searchContext, next, perHit); err != nil {
 			return nil, err
@@ -263,6 +276,9 @@ func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.C
 	hc.scoredCandidates = raw.ScoredCandidates
 	hc.totalCandidates = raw.TotalCandidates
 	hc.partitions = raw.Partitions
+	hc.idComparisons = raw.IDComparisons
+	hc.idBlocksSkipped = raw.IDBlocksSkipped
+	hc.idValuesLoaded = raw.IDValuesLoaded
 	return hc.finishRawTopN(raw.Matches, searchContext, bucket), nil
 }
 
@@ -326,32 +342,17 @@ func (hc *TopNCollector) collectSingle(ctx *search.Context, d *search.DocumentMa
 		}
 	}
 
-	// optimization, we track lowest sorting hit already removed from heap
-	// with this one comparison, we can avoid all heap operations if
-	// this hit would have been added and then immediately removed
-	if hc.lowestMatchOutsideResults != nil {
-		cmp := hc.compare(d, hc.lowestMatchOutsideResults)
-		if cmp >= 0 {
-			// this hit can't possibly be in the result set, so avoid heap ops
-			ctx.DocumentMatchPool.Put(d)
-			return nil
-		}
+	// Compare against the actual last retained hit, even if nothing has
+	// been evicted yet. The store owns this hit until the next insertion.
+	if hc.worst != nil && hc.compare(d, hc.worst) >= 0 {
+		ctx.DocumentMatchPool.Put(d)
+		return nil
 	}
-
-	removed := hc.store.AddNotExceedingSize(d, hc.size+hc.skip)
+	size := hc.size + hc.skip
+	removed := hc.store.AddNotExceedingSize(d, size)
+	hc.worst = hc.store.worstIfFull(size)
 	if removed != nil {
-		if hc.lowestMatchOutsideResults == nil {
-			hc.lowestMatchOutsideResults = removed
-		} else {
-			cmp := hc.compare(removed, hc.lowestMatchOutsideResults)
-			if cmp < 0 {
-				tmp := hc.lowestMatchOutsideResults
-				hc.lowestMatchOutsideResults = removed
-				ctx.DocumentMatchPool.Put(tmp)
-			} else {
-				ctx.DocumentMatchPool.Put(removed)
-			}
-		}
+		ctx.DocumentMatchPool.Put(removed)
 	}
 	return nil
 }

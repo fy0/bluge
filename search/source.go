@@ -77,7 +77,9 @@ func (f FieldSource) Fields() []string {
 }
 
 func (f FieldSource) Value(match *DocumentMatch) []byte {
-	return firstTerm(RemoveNumericPaddedTerms(f.Values(match)))
+	// RemoveNumericPaddedTerms preserves the first term in both branches.
+	// Avoid decoding every text key as a number just to read that term.
+	return firstTerm(f.Values(match))
 }
 
 func (f FieldSource) Values(match *DocumentMatch) [][]byte {

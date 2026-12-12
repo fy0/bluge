@@ -238,8 +238,14 @@ func (s *TermSearcher) rawTopNSerial(ctx context.Context, searchContext *search.
 		if !exists {
 			break
 		}
-		if len(impacts) > 0 && len(state.matches) == opts.Size &&
-			!state.competitive(blockScorer.ScoreImpactUpperBound(impacts)) {
+		competitive := true
+		if len(impacts) > 0 && len(state.matches) == opts.Size {
+			competitive, err = state.competitiveBlock(s.indexReader, target, end, blockScorer.ScoreImpactUpperBound(impacts))
+			if err != nil {
+				return state.result, true, err
+			}
+		}
+		if !competitive {
 			if end == math.MaxUint64 {
 				break
 			}

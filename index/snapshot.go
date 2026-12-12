@@ -30,6 +30,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 
+	"github.com/fy0/bluge/internal/idblock"
 	segment "github.com/fy0/bluge/segment"
 )
 
@@ -975,6 +976,24 @@ func readVarLenString(r *bufio.Reader) (int, string, error) {
 func (i *Snapshot) DocumentValueReader(fields []string) (
 	segment.DocumentValueReader, error) {
 	return &documentValueReader{i: i, fields: fields, currSegmentIndex: -1}, nil
+}
+
+// IDSortBlock returns a read-only comparison table and its half-open global
+// range. A wrapper can override DocValues, as can virtual fields.
+func (i *Snapshot) IDSortBlock(owner any, number uint64) (idblock.View, uint64, uint64, error) {
+	if owner != i || len(i.segment) == 0 || len(i.parent.config.virtualFields[documentIDField]) != 0 {
+		return idblock.View{}, 0, 0, nil
+	}
+	j, local := i.segmentIndexAndLocalDocNumFromGlobal(number)
+	s := i.segment[j].segment
+	provider, ok := s.UnderlyingSegment().(interface {
+		IDSortBlock(uint64) (*idblock.Block, uint64, uint64, error)
+	})
+	if !ok || local >= s.Count() {
+		return idblock.View{}, 0, 0, nil
+	}
+	b, first, end, err := provider.IDSortBlock(local)
+	return b.View(), first + i.offsets[j], end + i.offsets[j], err
 }
 
 func (i *Snapshot) Backup(remote Directory, cancel chan struct{}) error {

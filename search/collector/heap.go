@@ -36,9 +36,25 @@ func newStoreHeap(capacity int, compare collectorCompare) *collectStoreHeap {
 
 func (c *collectStoreHeap) AddNotExceedingSize(doc *search.DocumentMatch,
 	size int) *search.DocumentMatch {
+	if size > 0 && c.Len() == size {
+		worst := c.heap[0]
+		if c.compare(doc, worst) >= 0 {
+			return doc
+		}
+		c.heap[0] = doc
+		heap.Fix(c, 0)
+		return worst
+	}
 	c.add(doc)
 	if c.Len() > size {
 		return c.removeLast()
+	}
+	return nil
+}
+
+func (c *collectStoreHeap) worstIfFull(size int) *search.DocumentMatch {
+	if size > 0 && c.Len() == size {
+		return c.heap[0]
 	}
 	return nil
 }

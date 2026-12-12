@@ -189,8 +189,13 @@ func TestRawTopNIDTiesAndSkipping(t *testing.T) {
 				if !reflect.DeepEqual(got, want) || bucket.Count() != full.Count() || bucket.Metric("max_score") != full.Metric("max_score") {
 					t.Fatalf("%s standard=%t: got %+v, want %+v", key, standard, got, want)
 				}
-				if c.TotalCandidates() != 2048 || c.ScoredCandidates() != 128 {
-					t.Fatalf("score and %s: scored %d of %d, want 128 of 2048", key, c.ScoredCandidates(), c.TotalCandidates())
+				scored, skipped := uint64(128), uint64(0)
+				if key == "-_id" {
+					// The final block can tie on score but all its IDs are smaller.
+					scored, skipped = 64, 1
+				}
+				if c.TotalCandidates() != 2048 || c.ScoredCandidates() != scored || c.IDBlocksSkipped() != skipped {
+					t.Fatalf("score and %s: scored %d of %d, ID skips %d", key, c.ScoredCandidates(), c.TotalCandidates(), c.IDBlocksSkipped())
 				}
 				if key == "_id" && string(got[0].keys[1]) != "id-0004" {
 					t.Fatalf("lost a later tie: %+v", got)

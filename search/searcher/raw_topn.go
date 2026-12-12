@@ -31,6 +31,9 @@ type rawTopNState struct {
 	size    int
 	order   search.SortOrder
 	fields  []string
+	ids     search.IDComparator
+	ties    bool
+	run     *idTieRun
 }
 
 func (s *rawTopNState) init(opts search.RawTopNOptions) bool {
@@ -80,16 +83,66 @@ func (s *rawTopNState) competitive(upper float64) bool {
 	return upper > worst || (upper == worst && s.order != nil)
 }
 
+func (s *rawTopNState) competitiveBlock(reader search.Reader, first, end uint64, upper float64) (bool, error) {
+	if !s.competitive(upper) {
+		return false, nil
+	}
+	if s.order == nil || len(s.matches) < s.size ||
+		math.Float64bits(upper) != math.Float64bits(s.matches[0].Score) {
+		return true, nil
+	}
+	possible, err := s.ids.CanBeat(reader, first, end, s.matches[0].SortValue[1], s.order.IDDescending())
+	if !possible && err == nil {
+		s.result.IDBlocksSkipped++
+	}
+	return possible, err
+}
+
+func (s *rawTopNState) collectTie(reader search.Reader, n uint64) (bool, error) {
+	worst := s.matches[0]
+	cmp, known, err := s.ids.Compare(reader, n, worst.SortValue[1])
+	if !known || err != nil {
+		return false, err
+	}
+	s.result.IDComparisons++
+	if s.order.IDDescending() {
+		cmp = -cmp
+	}
+	if cmp < 0 || (cmp == 0 && int(n)+1 < worst.HitNumber) {
+		if s.size <= maxTieRun && s.ids.Improving(s.order.IDDescending()) {
+			s.startRun(n)
+			return true, nil
+		}
+		s.ids.ReplaceTie(worst, n)
+		s.ties = true
+		heap.Fix(s, 0)
+	}
+	return true, nil
+}
+
 func (s *rawTopNState) collect(reader search.Reader, number uint64, score float64) error {
 	s.result.ScoredCandidates++
+	if s.run != nil && s.run.count != 0 {
+		if s.run.append(reader, number, score, s.size) {
+			return nil
+		}
+		s.flushRun()
+	}
 	if !s.competitive(score) {
 		return nil
+	}
+	if s.order != nil && len(s.matches) == s.size &&
+		math.Float64bits(score) == math.Float64bits(s.matches[0].Score) {
+		if used, err := s.collectTie(reader, number); used || err != nil {
+			return err
+		}
 	}
 	match := s.context.DocumentMatchPool.Get()
 	match.SetReader(reader)
 	match.Number, match.Score = number, score
 	match.HitNumber = int(number) + 1
 	if s.order != nil {
+		s.result.IDValuesLoaded++
 		if err := match.LoadDocumentValues(s.context, s.fields); err != nil {
 			return err
 		}
@@ -108,6 +161,12 @@ func (s *rawTopNState) collect(reader search.Reader, number uint64, score float6
 }
 
 func (s *rawTopNState) finish() search.RawTopNResult {
+	if s.run != nil {
+		s.flushRun()
+	}
+	if s.ties {
+		s.ids.FinishTies(s.matches)
+	}
 	sort.Sort(sort.Reverse(s))
 	s.result.Matches = s.matches
 	return s.result
@@ -342,7 +401,10 @@ func (p *wandPlan) runSerial(ctx context.Context, sc *search.Context, opts searc
 		}
 		// If an exact total is requested, enumerate a losing block without
 		// scoring it. Count only documents that satisfy every group threshold.
-		score := state.competitive(bound.score)
+		score, err := state.competitiveBlock(p.cursors[0].term.indexReader, target, end, bound.score)
+		if err != nil {
+			return state.result, true, err
+		}
 		blocks++
 		if !score {
 			losing++
