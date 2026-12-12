@@ -113,6 +113,16 @@ func (b *Bucket) Count() uint64 {
 	return 0
 }
 
+// CountIsExact reports whether a count was collected without truncation.
+func (b *Bucket) CountIsExact() bool {
+	c, ok := b.aggregations["count"].(MetricCalculator)
+	if !ok {
+		return false
+	}
+	bounded, ok := c.(interface{ IsLowerBound() bool })
+	return !ok || !bounded.IsLowerBound()
+}
+
 func (b *Bucket) Duration() time.Duration {
 	if durationAgg, ok := b.aggregations["duration"]; ok {
 		if durationCalc, ok := durationAgg.(DurationCalculator); ok {

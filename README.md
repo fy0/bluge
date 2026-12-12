@@ -455,6 +455,29 @@ average-length numerator. Both modes use the same norm encoding.
     }
 ```
 
+Standard aggregations return an exact count by default. Applications that
+display a lower bound such as `10000+` can opt into a threshold. The top
+hits, sort keys and pagination stay exact. A limit of zero restores exact
+counting. Some queries can skip blocks after the threshold is exceeded.
+Custom aggregations that consume individual matches still visit every hit.
+
+```go
+    request := bluge.NewTopNSearch(10, query).
+        SortBy([]string{"-_score", "_id"}).
+        WithStandardAggregations().
+        WithTotalHitsThreshold(10000)
+    it, err := reader.Search(context.Background(), request)
+    if err != nil {
+        log.Fatal(err)
+    }
+    stats := it.Aggregations()
+    if stats.CountIsExact() {
+        fmt.Printf("%d matches\n", stats.Count())
+    } else {
+        fmt.Printf("%d+ matches\n", stats.Count())
+    }
+```
+
 ## Repobeats
 
 ![Alt](https://repobeats.axiom.co/api/embed/0d7f8bc7927e15b07f1ae592eeff01811c5a2f80.svg "Repobeats analytics image")

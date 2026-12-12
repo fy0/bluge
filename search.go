@@ -59,11 +59,12 @@ func (b BaseSearch) Searcher(i search.Reader, config Config) (search.Searcher, e
 // It also allows for skipping a specified number of matches which can be used to enable pagination.
 type TopNSearch struct {
 	BaseSearch
-	n        int
-	from     int
-	sort     search.SortOrder
-	after    [][]byte
-	reversed bool
+	n          int
+	from       int
+	sort       search.SortOrder
+	after      [][]byte
+	reversed   bool
+	countLimit uint64
 }
 
 // NewTopNSearch creates a search which will find the matches and return the first N when ordered by the
@@ -94,8 +95,20 @@ var standardAggs = search.Aggregations{
 //   - duration (time taken performing the search)
 func (s *TopNSearch) WithStandardAggregations() *TopNSearch {
 	for name, agg := range standardAggs {
+		if name == "count" && s.countLimit > 0 {
+			agg = aggregations.CountMatchesUpTo(s.countLimit)
+		}
 		s.AddAggregation(name, agg)
 	}
+	return s
+}
+
+// WithTotalHitsThreshold requests a count capped at limit. When more hits
+// exist, Aggregations().Count() returns limit and CountIsExact() is false.
+// A zero limit restores exact counting. Ranking and pagination stay exact.
+func (s *TopNSearch) WithTotalHitsThreshold(limit uint64) *TopNSearch {
+	s.countLimit = limit
+	s.AddAggregation("count", aggregations.CountMatchesUpTo(limit))
 	return s
 }
 

@@ -35,3 +35,26 @@ var countSource = &countingSource{}
 func CountMatches() *SingleValueMetric {
 	return Sum(countSource)
 }
+
+// CountMatchesUpTo reports a lower bound once the count exceeds a positive
+// limit. Zero requests the ordinary exact count.
+func CountMatchesUpTo(limit uint64) *SingleValueMetric {
+	c := CountMatches()
+	c.countLimit = limit
+	return c
+}
+
+// CountThreshold is the largest count requested by a summary-only bucket.
+// Any exact counter, including one under another name, requires a full count.
+func CountThreshold(bucket *search.Bucket) uint64 {
+	var limit uint64
+	for _, calc := range bucket.Aggregations() {
+		if c, ok := calc.(*SingleValueCalculator); ok && c.src == countSource {
+			if c.countLimit == 0 {
+				return 0
+			}
+			limit = max(limit, c.countLimit)
+		}
+	}
+	return limit
+}

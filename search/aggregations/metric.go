@@ -21,10 +21,11 @@ import (
 )
 
 type SingleValueMetric struct {
-	src      search.NumericValuesSource
-	init     float64
-	compute  SingleValueCalculatorFunc
-	maxScore bool
+	countLimit uint64
+	src        search.NumericValuesSource
+	init       float64
+	compute    SingleValueCalculatorFunc
+	maxScore   bool
 }
 
 func Sum(src search.NumericValuesSource) *SingleValueMetric {
@@ -72,10 +73,11 @@ func (s *SingleValueMetric) Fields() []string {
 
 func (s *SingleValueMetric) Calculator() search.Calculator {
 	rv := &SingleValueCalculator{
-		val:      s.init,
-		src:      s.src,
-		compute:  s.compute,
-		maxScore: s.maxScore,
+		countLimit: s.countLimit,
+		val:        s.init,
+		src:        s.src,
+		compute:    s.compute,
+		maxScore:   s.maxScore,
 	}
 	return rv
 }
@@ -83,10 +85,11 @@ func (s *SingleValueMetric) Calculator() search.Calculator {
 type SingleValueCalculatorFunc func(*SingleValueCalculator, float64)
 
 type SingleValueCalculator struct {
-	src      search.NumericValuesSource
-	val      float64
-	compute  SingleValueCalculatorFunc
-	maxScore bool
+	countLimit uint64
+	src        search.NumericValuesSource
+	val        float64
+	compute    SingleValueCalculatorFunc
+	maxScore   bool
 }
 
 // ScoreSummary returns a function that consumes an exact hit count and maximum
@@ -133,7 +136,14 @@ func (s *SingleValueCalculator) Merge(other search.Calculator) {
 func (s *SingleValueCalculator) Finish() {}
 
 func (s *SingleValueCalculator) Value() float64 {
+	if s.IsLowerBound() {
+		return float64(s.countLimit)
+	}
 	return s.val
+}
+
+func (s *SingleValueCalculator) IsLowerBound() bool {
+	return s.countLimit > 0 && s.val > float64(s.countLimit)
 }
 
 type WeightedAvgMetric struct {

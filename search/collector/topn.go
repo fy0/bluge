@@ -239,6 +239,9 @@ func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.C
 	var err error
 	if provider, ok := searcher.(search.RawTopNOptionsProvider); ok {
 		opts := search.RawTopNOptions{Size: size, Count: summarize != nil}
+		if opts.Count {
+			opts.CountThreshold = aggregations.CountThreshold(bucket)
+		}
 		if !hc.scoreSort {
 			opts.Sort = hc.sort
 		}

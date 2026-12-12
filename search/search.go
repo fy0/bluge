@@ -268,7 +268,7 @@ type RawTopNResult struct {
 	Matches          DocumentMatchCollection
 	ScoredCandidates uint64
 	TotalCandidates  uint64
-	MatchCount       uint64 // Distinct live hits when an exact count was requested.
+	MatchCount       uint64 // Distinct live hits, possibly partial once CountThreshold is exceeded.
 }
 
 // RawTopNProvider is an optional fast path used only by compatible collectors.
@@ -280,9 +280,10 @@ type RawTopNProvider interface {
 // RawTopNOptions requests an exact ordering and optionally an exact count.
 // An empty Sort uses descending score with natural document order for ties.
 type RawTopNOptions struct {
-	Size  int
-	Sort  SortOrder
-	Count bool
+	Size           int
+	Sort           SortOrder
+	Count          bool
+	CountThreshold uint64 // When positive, counting may stop after the next hit beyond this limit.
 }
 
 // RawTopNOptionsProvider may decline unsupported options before consuming

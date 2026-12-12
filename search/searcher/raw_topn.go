@@ -299,7 +299,8 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 		if !score {
 			losing++
 		}
-		if score || opts.Count {
+		needCount := opts.Count && (opts.CountThreshold == 0 || state.result.MatchCount <= opts.CountThreshold)
+		if score || needCount {
 			if err := p.advance(target); err != nil {
 				return state.result, true, err
 			}
