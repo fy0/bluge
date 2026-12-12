@@ -28,9 +28,23 @@ func (o SortOrder) Fields() (fields []string) {
 	return fields
 }
 
+// Copy isolates the sort flags so reversing a page leaves the request intact.
+// User-supplied value sources are shared.
 func (o SortOrder) Copy() SortOrder {
 	rv := make(SortOrder, len(o))
-	copy(rv, o)
+	for i, s := range o {
+		if s == nil {
+			continue
+		}
+		clone := *s
+		if source, ok := s.source.(*MissingTextValueSource); ok {
+			// SortBy's missing-value sentinel points back to its owning Sort.
+			if _, ok := source.replacement.(*sortFirstLast); ok {
+				clone.setSource(source.primary)
+			}
+		}
+		rv[i] = &clone
+	}
 	return rv
 }
 
@@ -142,13 +156,15 @@ type Sort struct {
 
 func SortBy(source TextValueSource) *Sort {
 	rv := &Sort{}
-
-	rv.source = MissingTextValue(source, &sortFirstLast{
-		desc:  &rv.desc,
-		first: &rv.missingFirst,
-	})
-
+	rv.setSource(source)
 	return rv
+}
+
+func (s *Sort) setSource(source TextValueSource) {
+	s.source = MissingTextValue(source, &sortFirstLast{
+		desc:  &s.desc,
+		first: &s.missingFirst,
+	})
 }
 
 func (s *Sort) Desc() *Sort {
