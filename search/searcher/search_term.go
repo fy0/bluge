@@ -176,18 +176,26 @@ func (s *TermSearcher) DocumentMatchPoolSize() int {
 
 func (s *TermSearcher) RawTopN(ctx context.Context, searchContext *search.Context,
 	size int) (search.RawTopNResult, bool, error) {
-	state := rawTopNState{result: search.RawTopNResult{TotalCandidates: s.reader.Count()},
-		context: searchContext, size: size}
+	return s.RawTopNWithOptions(ctx, searchContext, search.RawTopNOptions{Size: size})
+}
+
+func (s *TermSearcher) RawTopNWithOptions(ctx context.Context, searchContext *search.Context,
+	opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	state := rawTopNState{result: search.RawTopNResult{TotalCandidates: s.ExactMatchCount()},
+		context: searchContext}
 	blockReader, ok := s.reader.(segment.ImpactPostingsIterator)
 	blockScorer, scorerOK := s.scorer.(impactScorer)
 	if !ok || !scorerOK || !blockReader.HasImpacts() || s.options.Explain ||
 		s.options.IncludeTermVectors || s.options.Score == optionScoringNone {
 		return state.result, false, nil
 	}
-	if size <= 0 {
+	if !state.init(opts) {
+		return state.result, false, nil
+	}
+	state.result.MatchCount = state.result.TotalCandidates
+	if opts.Size <= 0 {
 		return state.result, true, nil
 	}
-	state.matches = make(rawTopNHeap, 0, size)
 	var posting segment.Posting
 	var target, visited uint64
 	for {
@@ -202,8 +210,8 @@ func (s *TermSearcher) RawTopN(ctx context.Context, searchContext *search.Contex
 		if !exists {
 			break
 		}
-		if len(impacts) > 0 && len(state.matches) == size &&
-			blockScorer.ScoreImpactUpperBound(impacts) <= state.matches[0].Score {
+		if len(impacts) > 0 && len(state.matches) == opts.Size &&
+			!state.competitive(blockScorer.ScoreImpactUpperBound(impacts)) {
 			if end == math.MaxUint64 {
 				break
 			}
@@ -235,7 +243,9 @@ func (s *TermSearcher) collectRawBlock(ctx context.Context, state *rawTopNState,
 		if err := rawTopNContext(ctx, state.result.ScoredCandidates); err != nil {
 			return nil, err
 		}
-		state.collect(s.indexReader, posting.Number(), s.scorePosting(posting))
+		if err := state.collect(s.indexReader, posting.Number(), s.scorePosting(posting)); err != nil {
+			return nil, err
+		}
 		posting, err = s.reader.Next()
 		if err != nil {
 			return nil, err

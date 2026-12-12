@@ -30,7 +30,20 @@ type searcherCurr struct {
 
 func (s *DisjunctionHeapSearcher) RawTopN(ctx context.Context, searchContext *search.Context,
 	size int) (search.RawTopNResult, bool, error) {
-	return rawTopNDisjunction(ctx, searchContext, size, s.searchers, s.scorer, s.options, s.min)
+	// Preserve the existing score-only fast path for flat, wide ORs.
+	if s.min > 1 {
+		return search.RawTopNResult{}, false, nil
+	}
+	for _, child := range s.searchers {
+		if _, ok := child.(*TermSearcher); !ok {
+			return search.RawTopNResult{}, false, nil
+		}
+	}
+	var p wandPlan
+	if _, ok := p.group(s.searchers, 1, s.scorer, s.options); !ok {
+		return search.RawTopNResult{}, false, nil
+	}
+	return p.run(ctx, searchContext, search.RawTopNOptions{Size: size})
 }
 
 type DisjunctionHeapSearcher struct {

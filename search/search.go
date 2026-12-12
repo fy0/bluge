@@ -268,12 +268,27 @@ type RawTopNResult struct {
 	Matches          DocumentMatchCollection
 	ScoredCandidates uint64
 	TotalCandidates  uint64
+	MatchCount       uint64 // Distinct live hits when an exact count was requested.
 }
 
 // RawTopNProvider is an optional fast path used only by compatible collectors.
 // A false return leaves the searcher untouched so collection can fall back.
 type RawTopNProvider interface {
 	RawTopN(context.Context, *Context, int) (RawTopNResult, bool, error)
+}
+
+// RawTopNOptions requests an exact ordering and optionally an exact count.
+// An empty Sort uses descending score with natural document order for ties.
+type RawTopNOptions struct {
+	Size  int
+	Sort  SortOrder
+	Count bool
+}
+
+// RawTopNOptionsProvider may decline unsupported options before consuming
+// postings. For secondary sorting it must return owned sort keys on every hit.
+type RawTopNOptionsProvider interface {
+	RawTopNWithOptions(context.Context, *Context, RawTopNOptions) (RawTopNResult, bool, error)
 }
 
 // QueryNormSearcher is optionally implemented by searchers that participate

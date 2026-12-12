@@ -134,7 +134,7 @@ func (hc *TopNCollector) BackingSize() int {
 	return hc.backingSize
 }
 
-// ScoredCandidates reports how many postings the Raw Top-N path scored.
+// ScoredCandidates reports how many matching documents Raw Top-N scored.
 func (hc *TopNCollector) ScoredCandidates() uint64 { return hc.scoredCandidates }
 
 // TotalCandidates reports the number of postings before block skipping.
@@ -168,7 +168,7 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hc.scoreSort && hc.searchAfter == nil && perHit == nil {
+	if hc.searchAfter == nil && perHit == nil && (hc.scoreSort || hc.sort.IsScoreThenID()) {
 		it, err := hc.tryRawTopN(ctx, searchContext, searcher, bucket, summarize)
 		if err != nil || it != nil {
 			return it, err
@@ -230,24 +230,28 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 
 func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.Context,
 	searcher search.Collectible, bucket *search.Bucket, summarize func(uint64, float64)) (search.DocumentMatchIterator, error) {
-	provider, ok := searcher.(search.RawTopNProvider)
-	if !ok {
-		return nil, nil
-	}
-	// TotalCandidates may double-count documents matching multiple terms.
-	// A summary requires an exact count and at least one slot for the maximum.
-	counter, exact := searcher.(interface{ ExactMatchCount() uint64 })
 	size := hc.size + hc.skip
-	if summarize != nil && (!exact || size <= 0) {
+	if summarize != nil && size <= 0 {
 		return nil, nil
 	}
-	raw, used, err := provider.RawTopN(ctx, searchContext, size)
+	var raw search.RawTopNResult
+	var used bool
+	var err error
+	if provider, ok := searcher.(search.RawTopNOptionsProvider); ok {
+		opts := search.RawTopNOptions{Size: size, Count: summarize != nil}
+		if !hc.scoreSort {
+			opts.Sort = hc.sort
+		}
+		raw, used, err = provider.RawTopNWithOptions(ctx, searchContext, opts)
+	} else if provider, ok := searcher.(search.RawTopNProvider); ok && hc.scoreSort && summarize == nil {
+		raw, used, err = provider.RawTopN(ctx, searchContext, size)
+	}
 	if err != nil || !used {
 		return nil, err
 	}
 	if summarize != nil && len(raw.Matches) > 0 {
 		// Read the best hit before applying the offset.
-		summarize(counter.ExactMatchCount(), raw.Matches[0].Score)
+		summarize(raw.MatchCount, raw.Matches[0].Score)
 	}
 	hc.scoredCandidates = raw.ScoredCandidates
 	hc.totalCandidates = raw.TotalCandidates
@@ -272,7 +276,9 @@ func (hc *TopNCollector) finishRawTopN(matches search.DocumentMatchCollection,
 	}
 	for _, match := range matches {
 		match.Complete(nil)
-		hc.sort.Compute(match)
+		if hc.scoreSort {
+			hc.sort.Compute(match)
+		}
 	}
 	hc.results = matches
 	bucket.Finish()

@@ -22,84 +22,102 @@ type rawCompositeScorer interface {
 	ScoreCompositeSum(float64) (float64, bool)
 }
 
-type rawTopNHeap search.DocumentMatchCollection
-
-func (h rawTopNHeap) Len() int { return len(h) }
-func (h rawTopNHeap) Less(i, j int) bool {
-	if h[i].Score != h[j].Score {
-		return h[i].Score < h[j].Score
-	}
-	return h[i].Number > h[j].Number
-}
-func (h rawTopNHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *rawTopNHeap) Push(value interface{}) {
-	*h = append(*h, value.(*search.DocumentMatch))
-}
-func (h *rawTopNHeap) Pop() interface{} {
-	old := *h
-	last := len(old) - 1
-	value := old[last]
-	old[last] = nil
-	*h = old[:last]
-	return value
-}
-
-func rawTopNBetter(score float64, number uint64, worst *search.DocumentMatch) bool {
-	return score > worst.Score || score == worst.Score && number < worst.Number
-}
-
-func rawTopNSorted(matches rawTopNHeap) search.DocumentMatchCollection {
-	rv := search.DocumentMatchCollection(matches)
-	sort.Slice(rv, func(i, j int) bool {
-		if rv[i].Score != rv[j].Score {
-			return rv[i].Score > rv[j].Score
-		}
-		return rv[i].Number < rv[j].Number
-	})
-	return rv
-}
-
-func rawTopNAdd(h *rawTopNHeap, size int, match *search.DocumentMatch) *search.DocumentMatch {
-	if len(*h) < size {
-		heap.Push(h, match)
-		return nil
-	}
-	removed := heap.Pop(h).(*search.DocumentMatch)
-	heap.Push(h, match)
-	return removed
-}
-
-type wandTermCursor struct {
-	term        *TermSearcher
-	blocks      segment.ImpactPostingsIterator
-	blockScorer impactScorer
-	posting     segment.Posting
-}
-
 type rawTopNState struct {
+	visited uint64
 	result  search.RawTopNResult
-	matches rawTopNHeap
+	matches search.DocumentMatchCollection
 	context *search.Context
 	size    int
+	order   search.SortOrder
+	fields  []string
 }
 
-func (s *rawTopNState) collect(reader search.Reader, number uint64, score float64) {
+func (s *rawTopNState) init(opts search.RawTopNOptions) bool {
+	if len(opts.Sort) > 0 && !opts.Sort.IsScoreDescending() {
+		if !opts.Sort.IsScoreThenID() {
+			return false
+		}
+		s.order = opts.Sort
+		s.fields = opts.Sort.Fields()
+	}
+	s.size = opts.Size
+	// A deep offset can greatly exceed the number of actual hits.
+	s.matches = make(search.DocumentMatchCollection, 0, min(max(s.size, 0), 1024))
+	return true
+}
+
+// The root is the worst retained hit. SortValue owns the ID bytes even
+// after the DocValues reader moves on to another compressed chunk.
+func (s *rawTopNState) Len() int { return len(s.matches) }
+func (s *rawTopNState) Less(i, j int) bool {
+	a, b := s.matches[i], s.matches[j]
+	if a.Score != b.Score {
+		return a.Score < b.Score
+	}
+	if s.order != nil {
+		return s.order.Compare(a, b) > 0
+	}
+	return a.Number > b.Number
+}
+func (s *rawTopNState) Swap(i, j int) { s.matches[i], s.matches[j] = s.matches[j], s.matches[i] }
+func (s *rawTopNState) Push(v any)    { s.matches = append(s.matches, v.(*search.DocumentMatch)) }
+func (s *rawTopNState) Pop() any {
+	last := len(s.matches) - 1
+	m := s.matches[last]
+	s.matches[last] = nil
+	s.matches = s.matches[:last]
+	return m
+}
+
+// Later postings lose natural-order ties. With an explicit ID key, a
+// block at the current threshold may still contain a better hit.
+func (s *rawTopNState) competitive(upper float64) bool {
+	if len(s.matches) < s.size {
+		return true
+	}
+	worst := s.matches[0].Score
+	return upper > worst || (upper == worst && s.order != nil)
+}
+
+func (s *rawTopNState) collect(reader search.Reader, number uint64, score float64) error {
 	s.result.ScoredCandidates++
-	if len(s.matches) == s.size && !rawTopNBetter(score, number, s.matches[0]) {
-		return
+	if !s.competitive(score) {
+		return nil
 	}
 	match := s.context.DocumentMatchPool.Get()
 	match.SetReader(reader)
 	match.Number, match.Score = number, score
 	match.HitNumber = int(number) + 1
-	if removed := rawTopNAdd(&s.matches, s.size, match); removed != nil {
-		s.context.DocumentMatchPool.Put(removed)
+	if s.order != nil {
+		if err := match.LoadDocumentValues(s.context, s.fields); err != nil {
+			return err
+		}
+		s.order.Compute(match)
 	}
+	if len(s.matches) < s.size {
+		heap.Push(s, match)
+	} else if s.order != nil && s.order.Compare(match, s.matches[0]) >= 0 {
+		s.context.DocumentMatchPool.Put(match)
+	} else {
+		s.context.DocumentMatchPool.Put(s.matches[0])
+		s.matches[0] = match
+		heap.Fix(s, 0)
+	}
+	return nil
 }
 
 func (s *rawTopNState) finish() search.RawTopNResult {
-	s.result.Matches = rawTopNSorted(s.matches)
+	sort.Sort(sort.Reverse(s))
+	s.result.Matches = s.matches
 	return s.result
+}
+
+type wandTermCursor struct {
+	slot        int
+	term        *TermSearcher
+	blocks      segment.ImpactPostingsIterator
+	blockScorer impactScorer
+	posting     segment.Posting
 }
 
 func rawTopNContext(ctx context.Context, count uint64) error {
@@ -109,65 +127,33 @@ func rawTopNContext(ctx context.Context, count uint64) error {
 	return nil
 }
 
-func rawTopNComposite(scorer search.CompositeScorer, options search.SearcherOptions, min int) (rawCompositeScorer, bool) {
-	composite, ok := scorer.(rawCompositeScorer)
-	if !ok || min > 1 || options.Explain || options.IncludeTermVectors || options.Score == optionScoringNone {
-		return nil, false
-	}
-	_, ok = composite.ScoreCompositeSum(1)
-	return composite, ok
-}
-
-func rawTopNCursors(searchers []search.Searcher) ([]wandTermCursor, uint64, bool) {
-	cursors := make([]wandTermCursor, len(searchers))
-	var total uint64
-	for i, child := range searchers {
-		term, ok := child.(*TermSearcher)
-		if !ok {
-			return nil, 0, false
-		}
-		blocks, ok := term.reader.(segment.ImpactPostingsIterator)
-		blockScorer, scorerOK := term.scorer.(impactScorer)
-		if !ok || !scorerOK || !blocks.HasImpacts() {
-			return nil, 0, false
-		}
-		total += term.reader.Count()
-		cursors[i] = wandTermCursor{term: term, blocks: blocks, blockScorer: blockScorer}
-	}
-	return cursors, total, true
-}
-
-type wandBlock struct {
-	end       uint64
-	upperSum  float64
-	unbounded bool
-}
-
-func wandBlockBounds(cursors []wandTermCursor, target uint64) ([]wandTermCursor, wandBlock, error) {
-	bounds := wandBlock{end: math.MaxUint64}
-	active := cursors[:0]
-	for _, cursor := range cursors {
-		end, impacts, exists, err := cursor.blocks.AdvanceShallow(target)
+func (p *wandPlan) blockBounds(target uint64) (uint64, wandValue, error) {
+	end := uint64(math.MaxUint64)
+	active := p.cursors[:0]
+	for _, cursor := range p.cursors {
+		last, impacts, exists, err := cursor.blocks.AdvanceShallow(target)
 		if err != nil {
-			return nil, bounds, err
+			return 0, wandValue{}, err
 		}
 		if !exists {
+			p.values[cursor.slot] = wandValue{}
 			continue
 		}
-		bounds.end = min(bounds.end, end)
-		if len(impacts) == 0 {
-			bounds.unbounded = true
-		} else {
-			bounds.upperSum += cursor.blockScorer.ScoreImpactUpperBound(impacts)
+		end = min(end, last)
+		upper := math.Inf(1)
+		if len(impacts) > 0 {
+			upper = cursor.blockScorer.ScoreImpactUpperBound(impacts)
 		}
+		p.values[cursor.slot] = wandValue{score: upper, matched: true}
 		active = append(active, cursor)
 	}
-	return active, bounds, nil
+	p.cursors = active
+	return end, p.evaluate(true), nil
 }
 
-func advanceWandCursors(cursors []wandTermCursor, target uint64) error {
-	for i := range cursors {
-		cursor := &cursors[i]
+func (p *wandPlan) advance(target uint64) error {
+	for i := range p.cursors {
+		cursor := &p.cursors[i]
 		if cursor.posting == nil || cursor.posting.Number() < target {
 			posting, err := cursor.term.reader.Advance(target)
 			if err != nil {
@@ -179,93 +165,96 @@ func advanceWandCursors(cursors []wandTermCursor, target uint64) error {
 	return nil
 }
 
-func wandCandidate(cursors []wandTermCursor, end uint64) uint64 {
+func (p *wandPlan) candidate(end uint64) uint64 {
 	candidate := uint64(math.MaxUint64)
-	for _, cursor := range cursors {
-		if cursor.posting != nil && cursor.posting.Number() <= end {
-			candidate = min(candidate, cursor.posting.Number())
+	for i := range p.cursors {
+		posting := p.cursors[i].posting
+		if posting != nil && posting.Number() <= end {
+			candidate = min(candidate, posting.Number())
 		}
 	}
 	return candidate
 }
 
-func scoreWandCandidate(cursors []wandTermCursor, candidate uint64) (float64, error) {
-	var score float64
-	for i := range cursors {
-		cursor := &cursors[i]
+func (p *wandPlan) visit(candidate uint64, score bool) (wandValue, error) {
+	for i := range p.cursors {
+		cursor := &p.cursors[i]
 		if cursor.posting == nil || cursor.posting.Number() != candidate {
+			p.values[cursor.slot] = wandValue{}
 			continue
 		}
-		score += cursor.term.scorePosting(cursor.posting)
+		v := wandValue{matched: true}
+		if score {
+			v.score = cursor.term.scorePosting(cursor.posting)
+		}
+		p.values[cursor.slot] = v
 		next, err := cursor.term.reader.Next()
 		if err != nil {
-			return 0, err
+			return wandValue{}, err
 		}
 		cursor.posting = next
 	}
-	return score, nil
+	return p.evaluate(score), nil
 }
 
-func scoreWandBlock(ctx context.Context, state *rawTopNState, cursors []wandTermCursor,
-	end uint64, composite rawCompositeScorer) error {
+func (p *wandPlan) collectBlock(ctx context.Context, state *rawTopNState, end uint64, score bool) error {
 	for {
-		candidate := wandCandidate(cursors, end)
+		candidate := p.candidate(end)
 		if candidate == math.MaxUint64 {
 			return nil
 		}
-		sum, err := scoreWandCandidate(cursors, candidate)
+		match, err := p.visit(candidate, score)
 		if err != nil {
 			return err
 		}
-		score, _ := composite.ScoreCompositeSum(sum)
-		state.collect(cursors[0].term.indexReader, candidate, score)
-		if err := rawTopNContext(ctx, state.result.ScoredCandidates); err != nil {
+		if match.matched {
+			state.result.MatchCount++
+			if score {
+				if err := state.collect(p.cursors[0].term.indexReader, candidate, match.score); err != nil {
+					return err
+				}
+			}
+		}
+		state.visited++
+		if err := rawTopNContext(ctx, state.visited); err != nil {
 			return err
 		}
 	}
 }
 
-func rawTopNDisjunction(ctx context.Context, searchContext *search.Context, size int,
-	searchers []search.Searcher, scorer search.CompositeScorer, options search.SearcherOptions,
-	min int) (search.RawTopNResult, bool, error) {
-	state := rawTopNState{context: searchContext, size: size}
-	composite, ok := rawTopNComposite(scorer, options, min)
-	if !ok {
+func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	state := rawTopNState{context: sc}
+	if opts.Size <= 0 || len(p.cursors) == 0 || !state.init(opts) {
 		return state.result, false, nil
 	}
-	cursors, total, ok := rawTopNCursors(searchers)
-	state.result.TotalCandidates = total
-	if !ok || size <= 0 || len(cursors) == 0 {
-		return state.result, ok, nil
-	}
-	state.matches = make(rawTopNHeap, 0, size)
-	var target, visited uint64
-	for len(cursors) > 0 {
-		visited++
-		if err := rawTopNContext(ctx, visited); err != nil {
+	state.result.TotalCandidates = p.total
+	var target uint64
+	for len(p.cursors) > 0 {
+		if err := ctx.Err(); err != nil {
 			return state.result, true, err
 		}
-		active, bounds, err := wandBlockBounds(cursors, target)
+		end, bound, err := p.blockBounds(target)
 		if err != nil {
 			return state.result, true, err
 		}
-		cursors = active
-		if len(cursors) == 0 {
+		if !bound.matched {
 			break
 		}
-		upperBound, _ := composite.ScoreCompositeSum(bounds.upperSum)
-		if bounds.unbounded || len(state.matches) < size || upperBound > state.matches[0].Score {
-			if err := advanceWandCursors(cursors, target); err != nil {
+		// If an exact total is requested, enumerate a losing block without
+		// scoring it. Count only documents that satisfy every group threshold.
+		score := state.competitive(bound.score)
+		if score || opts.Count {
+			if err := p.advance(target); err != nil {
 				return state.result, true, err
 			}
-			if err := scoreWandBlock(ctx, &state, cursors, bounds.end, composite); err != nil {
+			if err := p.collectBlock(ctx, &state, end, score); err != nil {
 				return state.result, true, err
 			}
 		}
-		if bounds.end == math.MaxUint64 {
+		if end == math.MaxUint64 {
 			break
 		}
-		target = bounds.end + 1
+		target = end + 1
 	}
 	return state.finish(), true, nil
 }

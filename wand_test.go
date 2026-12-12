@@ -108,7 +108,7 @@ func TestBM25RawTopNMatchesBaselineAndSkipsCandidates(t *testing.T) {
 		{NewTermQuery("alpha").SetField("body"), 0, 0, false, false},
 		{NewTermQuery("alpha").SetField("body"), 5, 0, true, false},
 		// The two posting lists overlap, so adding their counts is incorrect.
-		{NewMatchQuery("alpha padding").SetField("body"), 5, 0, false, false},
+		{NewMatchQuery("alpha padding").SetField("body"), 5, 0, false, true},
 	} {
 		req := NewTopNSearch(tc.size, tc.query).SetFrom(tc.from).WithStandardAggregations()
 		if tc.override {
@@ -131,7 +131,7 @@ func TestBM25RawTopNMatchesBaselineAndSkipsCandidates(t *testing.T) {
 		if (c.TotalCandidates() > 0) != tc.raw || it.Aggregations().Count() != 1000 {
 			t.Fatalf("%+v: raw candidates %d, count %d", tc, c.TotalCandidates(), it.Aggregations().Count())
 		}
-		if tc.raw && c.ScoredCandidates() >= 1000 {
+		if tc.raw && c.TotalCandidates() == 1000 && c.ScoredCandidates() >= 1000 {
 			t.Fatal("expected block skipping with exact aggregations")
 		}
 		got, want := it.Aggregations().Metric("max_score"), full.Aggregations().Metric("max_score")

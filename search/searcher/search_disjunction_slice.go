@@ -37,7 +37,16 @@ type DisjunctionSliceSearcher struct {
 
 func (s *DisjunctionSliceSearcher) RawTopN(ctx context.Context, searchContext *search.Context,
 	size int) (search.RawTopNResult, bool, error) {
-	return rawTopNDisjunction(ctx, searchContext, size, s.searchers, s.scorer, s.options, s.min)
+	return s.RawTopNWithOptions(ctx, searchContext, search.RawTopNOptions{Size: size})
+}
+
+func (s *DisjunctionSliceSearcher) RawTopNWithOptions(ctx context.Context, sc *search.Context,
+	opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	var p wandPlan
+	if _, ok := p.add(s); !ok {
+		return search.RawTopNResult{}, false, nil
+	}
+	return p.run(ctx, sc, opts)
 }
 
 func newDisjunctionSliceSearcher(qsearchers []search.Searcher, min int, scorer search.CompositeScorer, options search.SearcherOptions,

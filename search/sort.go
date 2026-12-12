@@ -79,6 +79,20 @@ func (o SortOrder) IsScoreDescending() bool {
 	return ok
 }
 
+// IsScoreThenID recognizes a descending score followed by the built-in ID
+// field in either direction. Custom sources can require additional state.
+func (o SortOrder) IsScoreThenID() bool {
+	if len(o) != 2 || !o[:1].IsScoreDescending() {
+		return false
+	}
+	missing, ok := o[1].source.(*MissingTextValueSource)
+	if !ok {
+		return false
+	}
+	id, ok := missing.primary.(FieldSource)
+	return ok && id == "_id"
+}
+
 func (o SortOrder) CompareScore(i, j *DocumentMatch) int {
 	if i.Score > j.Score {
 		return -1

@@ -1,5 +1,9 @@
 # Resident text search comparison
 
+The [Raw Top-N follow-up](../../docs/raw-topn-20261212.md) covers ID
+tie-breaking, grouped Boolean queries and exact totals after `e9e1a84`.
+The original measurements below describe the earlier collector changes.
+
 The October `LOCATION` benchmark measured a favorable case for Block-Max.
 On the same v2 index, revision `1df08ad` scored 1,979 of 287,959 live postings
 for Top 5. It skipped 99.31% of the scores. Adding standard aggregations to

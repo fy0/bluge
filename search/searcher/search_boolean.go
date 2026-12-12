@@ -36,6 +36,18 @@ type BooleanSearcher struct {
 	options         search.SearcherOptions
 }
 
+func (s *BooleanSearcher) RawTopNWithOptions(ctx context.Context, sc *search.Context,
+	opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	var p wandPlan
+	if _, ok := p.add(s); ok {
+		return p.run(ctx, sc, opts)
+	}
+	if !opts.Count && len(opts.Sort) == 0 {
+		return s.RawTopN(ctx, sc, opts.Size)
+	}
+	return search.RawTopNResult{}, false, nil
+}
+
 func (s *BooleanSearcher) RawTopN(ctx context.Context, searchContext *search.Context,
 	size int) (search.RawTopNResult, bool, error) {
 	var result search.RawTopNResult
