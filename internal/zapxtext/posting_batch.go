@@ -107,7 +107,9 @@ func (b *batchPostingCursor) read(i *PostingsIterator, dst []segment.RawPosting)
 		if n == 0 {
 			break
 		}
-		for _, num := range b.numbers[:n] {
+		stop := 0
+		for j := 0; j < n; {
+			num := b.numbers[j]
 			if uint64(num) >= end {
 				chunk := num / size
 				if err := i.loadChunk(int(chunk)); err != nil {
@@ -117,6 +119,30 @@ func (b *batchPostingCursor) read(i *PostingsIterator, dst []segment.RawPosting)
 				}
 				end = (uint64(chunk) + 1) * uint64(size)
 			}
+			// A maximal run of live rows in one chunk can be decoded
+			// without checking chunk boundaries and deletions per row.
+			if j >= stop {
+				limit := min(end, b.nextDeleted)
+				stop = n
+				if uint64(b.numbers[n-1]) >= limit {
+					stop = j
+					for stop < n && uint64(b.numbers[stop]) < limit {
+						stop++
+					}
+				}
+				if stop > j {
+					k := decodeBatch(i.freqNormReader.r, b.numbers[j:stop], dst[written:])
+					written += k
+					j += k
+					if j == stop {
+						continue
+					}
+					num = b.numbers[j]
+				}
+			}
+			// Consume deletion boundaries and any exceptional tail using
+			// the checked decoder without rescanning the same run.
+			j++
 			freq, norm, _, err := i.readFreqNormHasLocs()
 			if err != nil {
 				b.last = num
