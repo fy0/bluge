@@ -81,6 +81,7 @@ type SegmentBase struct {
 	sectionsIndexOffset uint64
 	fieldDvReaders      [][]*docValueReader // naive chunk cache per field; section->fieldID->reader
 	fieldDvNames        []string            // field names cached in fieldDvReaders
+	idValues            *idValueCache
 	size                int
 
 	invIndexCache     *invertedIndexCache
@@ -92,6 +93,9 @@ func (sb *SegmentBase) FormatVersion() uint32 {
 }
 
 func (sb *SegmentBase) Size() int {
+	if sb.idValues != nil {
+		return sb.size + int(sb.idValues.bytes.Load())
+	}
 	return sb.size
 }
 
@@ -627,6 +631,9 @@ func (sb *SegmentBase) loadDvReaders() error {
 		if reader != nil {
 			previousEnd = end
 			readers[fieldID] = reader
+			if field == blugeidx.IDFieldName {
+				sb.idValues = newIDValueCache(sb.numDocs, len(reader.chunkOffsets))
+			}
 			sb.fieldDvNames = append(sb.fieldDvNames, field)
 		}
 	}

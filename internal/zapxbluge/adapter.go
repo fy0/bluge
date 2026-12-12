@@ -344,6 +344,10 @@ func (p *postingsIteratorAdapter) Next() (blugeseg.Posting, error) {
 	return &p.current, nil
 }
 
+func (p *postingsIteratorAdapter) NextBatch(dst []blugeseg.RawPosting) (int, error) {
+	return p.inner.NextBatch(dst)
+}
+
 func (p *postingsIteratorAdapter) Advance(docNum uint64) (blugeseg.Posting, error) {
 	posting, err := p.inner.Advance(docNum)
 	if err != nil || posting == nil {

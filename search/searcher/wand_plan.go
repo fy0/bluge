@@ -71,11 +71,15 @@ func (p *wandPlan) add(s search.Searcher) (int, bool) {
 	case *DisjunctionSliceSearcher:
 		return p.group(q.searchers, max(q.min, 1), q.scorer, q.options)
 	case *ConjunctionSearcher:
-		// Keep the intersection searcher for real conjunctions. A single
-		// MUST is a common wrapper around each field's MinShould query.
-		if len(q.searchers) == 1 {
-			return p.group(q.searchers, 1, q.scorer, q.options)
+		// Widely different list sizes favor seeking from the rarest term.
+		// Comparable lists can intersect their masks before scoring.
+		if len(q.searchers) > 1 {
+			small, large := q.searchers[0].Count(), q.searchers[len(q.searchers)-1].Count()
+			if len(q.searchers) > denseTerms || small < 128 || large/small >= 8 {
+				return 0, false
+			}
 		}
+		return p.group(q.searchers, len(q.searchers), q.scorer, q.options)
 	}
 	return 0, false
 }

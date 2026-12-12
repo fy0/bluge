@@ -33,7 +33,7 @@ type postingsIterator struct {
 	includeNorm        bool
 	includeTermVectors bool
 	currPosting        segment.Posting
-	currID             uint64
+	nextID             uint64 // first target that does not require rewinding
 	impactState        int8
 	recycle            bool
 }
@@ -69,7 +69,7 @@ func (i *postingsIterator) Next() (segment.Posting, error) {
 		if next != nil {
 			rvNumber := next.Number() + i.snapshot.offsets[i.segmentOffset]
 			next.SetNumber(rvNumber)
-			i.currID = rvNumber
+			i.nextID = rvNumber + 1
 			i.currPosting = next
 			return next, nil
 		}
@@ -78,10 +78,47 @@ func (i *postingsIterator) Next() (segment.Posting, error) {
 	return nil, nil
 }
 
+// PostingBatchReader is only available when every segment can decode raw
+// scoring inputs. Check before consuming any postings.
+func (i *postingsIterator) PostingBatchReader() segment.PostingBatchReader {
+	if !i.includeFreq || !i.includeNorm || i.includeTermVectors {
+		return nil
+	}
+	for _, it := range i.iterators {
+		if _, ok := it.(segment.PostingBatchReader); !ok {
+			return nil
+		}
+	}
+	return postingBatchReader{i}
+}
+
+type postingBatchReader struct{ *postingsIterator }
+
+func (i postingBatchReader) NextBatch(dst []segment.RawPosting) (int, error) {
+	for len(dst) > 0 && i.segmentOffset < len(i.iterators) {
+		it := i.iterators[i.segmentOffset].(segment.PostingBatchReader)
+		n, err := it.NextBatch(dst)
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			i.segmentOffset++
+			continue
+		}
+		offset := i.snapshot.offsets[i.segmentOffset]
+		for j := range dst[:n] {
+			dst[j].Number += offset
+		}
+		i.nextID = dst[n-1].Number + 1
+		return n, nil
+	}
+	return 0, nil
+}
+
 func (i *postingsIterator) Advance(number uint64) (segment.Posting, error) {
 	// FIXME do something better
 	// for now, if we need to seek backwards, then restart from the beginning
-	if i.currPosting != nil && i.currID >= number {
+	if i.nextID > number {
 		i2, err := i.snapshot.PostingsIterator(i.term, i.field,
 			i.includeFreq, i.includeNorm, i.includeTermVectors)
 		if err != nil {
@@ -113,7 +150,7 @@ func (i *postingsIterator) Advance(number uint64) (segment.Posting, error) {
 
 	rvNumber := next.Number() + i.snapshot.offsets[i.segmentOffset]
 	next.SetNumber(rvNumber)
-	i.currID = rvNumber
+	i.nextID = rvNumber + 1
 	i.currPosting = next
 	return next, nil
 }
@@ -176,7 +213,6 @@ func (i *postingsIterator) AdvanceShallow(number uint64) (
 				return 0, nil, false, err
 			}
 			if exists {
-				i.segmentOffset = segIndex
 				return blockEnd + i.snapshot.offsets[segIndex], values, true, nil
 			}
 		} else {
@@ -185,7 +221,6 @@ func (i *postingsIterator) AdvanceShallow(number uint64) (
 			// segments can still use Block-Max.
 			segmentCount := i.snapshot.segment[segIndex].segment.Count()
 			if segmentCount > 0 {
-				i.segmentOffset = segIndex
 				return i.snapshot.offsets[segIndex] + segmentCount - 1, nil, true, nil
 			}
 		}

@@ -431,6 +431,17 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
 		return 1, i.normBits1Hit, false, nil
 	}
 
+	// Small frequencies and short fields are both single-byte varints.
+	// A zero frequency has no following norm and must use the regular path.
+	r := i.freqNormReader.r
+	if r.C+1 < len(r.S) {
+		f, norm := r.S[r.C], r.S[r.C+1]
+		if f >= 2 && (f|norm) < 128 {
+			r.C += 2
+			return uint64(f >> 1), uint64(norm), f&1 != 0, nil
+		}
+	}
+
 	freqHasLocs, err := i.freqNormReader.readUvarint()
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("error reading frequency: %v", err)
@@ -450,21 +461,7 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
 }
 
 func (i *PostingsIterator) skipFreqNormReadHasLocs() (bool, error) {
-	if i.normBits1Hit != 0 {
-		return false, nil
-	}
-
-	freqHasLocs, err := i.freqNormReader.readUvarint()
-	if err != nil {
-		return false, fmt.Errorf("error reading freqHasLocs: %v", err)
-	}
-
-	freq, hasLocs := decodeFreqHasLocs(freqHasLocs)
-	if freq == 0 {
-		return hasLocs, nil
-	}
-
-	_, err = i.freqNormReader.readUvarint()
+	_, _, hasLocs, err := i.readFreqNormHasLocs()
 	return hasLocs, err
 }
 
@@ -535,6 +532,26 @@ func (i *PostingsIterator) readLocation(reader *memUvarintReader, l *Location) e
 
 func (i *PostingsIterator) Next() (segment.Posting, error) {
 	return i.nextAtOrAfter(0)
+}
+
+// NextBatch is for scoring-only iterators. Use the same document decoder
+// as Next, including deletion filtering and one-hit handling.
+func (i *PostingsIterator) NextBatch(dst []blugeseg.RawPosting) (int, error) {
+	if i.includeLocs || (!i.includeFreqNorm && i.postings != nil) {
+		return 0, fmt.Errorf("batch scoring requires frequencies and norms without locations")
+	}
+	for n := range dst {
+		num, ok, err := i.nextDocNumAtOrAfter(0)
+		if err != nil || !ok {
+			return n, err
+		}
+		freq, norm, _, err := i.readFreqNormHasLocs()
+		if err != nil {
+			return n, err
+		}
+		dst[n] = blugeseg.RawPosting{Number: num, Frequency: int(freq), Norm: uint64(uint32(norm))}
+	}
+	return len(dst), nil
 }
 
 func (i *PostingsIterator) Advance(docNum uint64) (segment.Posting, error) {
@@ -775,7 +792,11 @@ func (i *PostingsIterator) nextDocNumAtOrAfterClean(
 		}
 		return uint64(n), true, nil
 	}
-	if i.postings.postings.GetCardinality()*2 < i.postings.sb.numDocs {
+	// For short forward seeks keep the decoder at its current position.
+	// Restarting a dense chunk would decode its entire prefix again for
+	// every block skipped by the scorer.
+	if uint32(atOrAfter)/i.postings.chunkSize == i.currChunk ||
+		i.postings.postings.GetCardinality()*2 < i.postings.sb.numDocs {
 		return i.nextDocNumAtOrAfterCleanSparse(atOrAfter)
 	}
 

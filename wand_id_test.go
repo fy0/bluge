@@ -83,7 +83,7 @@ func TestRawTopNBooleanMatchesFullTraversal(t *testing.T) {
 		{"both", NewBooleanQuery().AddShould(field("title", 2), field("body", 1)).SetMinShould(2), true},
 		{"missing", NewMatchQuery("alpha beta nope").SetField("body").SetMinShould(2), true},
 		{"excluded", NewBooleanQuery().AddShould(field("body", 1)).AddMustNot(NewTermQuery("gamma").SetField("body")), false},
-		{"and", NewMatchQuery("alpha beta").SetField("body").SetOperator(MatchQueryOperatorAnd), false},
+		{"and", NewMatchQuery("alpha beta").SetField("body").SetOperator(MatchQueryOperatorAnd), true},
 	}
 	for _, tc := range queries {
 		t.Run(tc.name, func(t *testing.T) {

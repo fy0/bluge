@@ -1,5 +1,9 @@
 # Resident text search comparison
 
+The [dense query report](../../docs/dense-topn-20261212.md) compares the
+current ID cache and batched Boolean evaluation with `e5c8b40` and Bleve
+v2.5.7. It includes exact totals, low-frequency cases, and both reader modes.
+
 The [Raw Top-N follow-up](../../docs/raw-topn-20261212.md) covers ID
 tie-breaking, grouped Boolean queries and exact totals after `e9e1a84`.
 The original measurements below describe the earlier collector changes.

@@ -12,6 +12,7 @@ import (
 	"container/heap"
 	"context"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/fy0/bluge/search"
@@ -114,6 +115,8 @@ func (s *rawTopNState) finish() search.RawTopNResult {
 
 type wandTermCursor struct {
 	slot        int
+	blockEnd    uint64
+	upper       float64
 	term        *TermSearcher
 	blocks      segment.ImpactPostingsIterator
 	blockScorer impactScorer
@@ -131,24 +134,63 @@ func (p *wandPlan) blockBounds(target uint64) (uint64, wandValue, error) {
 	end := uint64(math.MaxUint64)
 	active := p.cursors[:0]
 	for _, cursor := range p.cursors {
-		last, impacts, exists, err := cursor.blocks.AdvanceShallow(target)
-		if err != nil {
-			return 0, wandValue{}, err
+		// Other terms often have several blocks within this one's span.
+		if target == 0 || target > cursor.blockEnd {
+			last, impacts, exists, err := cursor.blocks.AdvanceShallow(target)
+			if err != nil {
+				return 0, wandValue{}, err
+			}
+			if !exists {
+				p.values[cursor.slot] = wandValue{}
+				continue
+			}
+			cursor.blockEnd, cursor.upper = last, math.Inf(1)
+			if len(impacts) > 0 {
+				cursor.upper = cursor.blockScorer.ScoreImpactUpperBound(impacts)
+			}
 		}
-		if !exists {
-			p.values[cursor.slot] = wandValue{}
-			continue
-		}
-		end = min(end, last)
-		upper := math.Inf(1)
-		if len(impacts) > 0 {
-			upper = cursor.blockScorer.ScoreImpactUpperBound(impacts)
-		}
-		p.values[cursor.slot] = wandValue{score: upper, matched: true}
+		end = min(end, cursor.blockEnd)
+		p.values[cursor.slot] = wandValue{score: cursor.upper, matched: true}
 		active = append(active, cursor)
 	}
 	p.cursors = active
 	return end, p.evaluate(true), nil
+}
+
+// Block-Max MAXSCORE partition. If the remaining low-impact clauses cannot
+// win on their own, a competitive document must hit at least one removed
+// clause. Re-evaluate the original expression (including boosts and minima)
+// rather than subtracting rounded bounds. visit rebuilds the scratch values.
+func (p *wandPlan) essentialMask(state *rawTopNState) uint64 {
+	if len(state.matches) < state.size || len(p.cursors) < 2 || len(p.cursors) > denseTerms {
+		return 0
+	}
+	var essential uint64
+	for range len(p.cursors) - 1 {
+		best := -1
+		for i, c := range p.cursors {
+			if p.values[c.slot].matched && (best < 0 || c.upper > p.cursors[best].upper) {
+				best = i
+			}
+		}
+		essential |= 1 << best
+		p.values[p.cursors[best].slot] = wandValue{}
+		remaining := p.evaluate(true)
+		if !remaining.matched || !state.competitive(remaining.score) {
+			return essential
+		}
+	}
+	return 0
+}
+
+func (p *wandPlan) hitsEssential(candidate, mask uint64) bool {
+	for ; mask != 0; mask &= mask - 1 {
+		posting := p.cursors[bits.TrailingZeros64(mask)].posting
+		if posting != nil && posting.Number() == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *wandPlan) advance(target uint64) error {
@@ -198,18 +240,23 @@ func (p *wandPlan) visit(candidate uint64, score bool) (wandValue, error) {
 }
 
 func (p *wandPlan) collectBlock(ctx context.Context, state *rawTopNState, end uint64, score bool) error {
+	var essential uint64
+	if score {
+		essential = p.essentialMask(state)
+	}
 	for {
 		candidate := p.candidate(end)
 		if candidate == math.MaxUint64 {
 			return nil
 		}
-		match, err := p.visit(candidate, score)
+		rank := score && (essential == 0 || p.hitsEssential(candidate, essential))
+		match, err := p.visit(candidate, rank)
 		if err != nil {
 			return err
 		}
 		if match.matched {
 			state.result.MatchCount++
-			if score {
+			if rank {
 				if err := state.collect(p.cursors[0].term.indexReader, candidate, match.score); err != nil {
 					return err
 				}
@@ -229,6 +276,11 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 	}
 	state.result.TotalCandidates = p.total
 	var target uint64
+	// Sample the initial blocks before trading impact skipping for batch
+	// decoding. Avoid allocating per-clause buffers for small or wide queries.
+	tryDense := len(p.cursors) > 1 && len(p.cursors) <= denseTerms &&
+		len(p.groups) > 0 && len(p.values) <= denseSlots && p.total >= 1024
+	var blocks, losing int
 	for len(p.cursors) > 0 {
 		if err := ctx.Err(); err != nil {
 			return state.result, true, err
@@ -243,12 +295,28 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 		// If an exact total is requested, enumerate a losing block without
 		// scoring it. Count only documents that satisfy every group threshold.
 		score := state.competitive(bound.score)
+		blocks++
+		if !score {
+			losing++
+		}
 		if score || opts.Count {
 			if err := p.advance(target); err != nil {
 				return state.result, true, err
 			}
 			if err := p.collectBlock(ctx, &state, end, score); err != nil {
 				return state.result, true, err
+			}
+			if tryDense && state.visited >= 256 {
+				tryDense = false
+				if score && len(p.cursors) > 1 && losing*8 <= blocks {
+					used, err := p.collectDense(ctx, &state)
+					if err != nil {
+						return state.result, true, err
+					}
+					if used {
+						return state.finish(), true, nil
+					}
+				}
 			}
 		}
 		if end == math.MaxUint64 {

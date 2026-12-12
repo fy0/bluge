@@ -90,6 +90,19 @@ type PostingsIterator interface {
 	Close() error
 }
 
+// RawPosting holds the scoring inputs for one live document, without locations.
+type RawPosting struct {
+	Number    uint64
+	Frequency int
+	Norm      uint64
+}
+
+// PostingBatchReader advances the same iterator as Next. A short batch is
+// allowed at segment boundaries. Zero entries with a nonempty dst means EOF.
+type PostingBatchReader interface {
+	NextBatch(dst []RawPosting) (int, error)
+}
+
 // Impact is one non-dominated frequency and raw-norm pair from a postings
 // block.  Scorers use the pairs to compute an exact upper bound for the block.
 type Impact struct {

@@ -25,6 +25,8 @@ import (
 
 	index "github.com/blevesearch/bleve_index_api"
 	segment "github.com/blevesearch/scorch_segment_api/v2"
+
+	"github.com/fy0/bluge/internal/blugeidx"
 )
 
 const reflectStaticSizedocValueReader = int(unsafe.Sizeof(docValueReader{}))
@@ -250,18 +252,20 @@ func (di *docValueReader) visitDocValues(docNum uint64,
 	if start > end || end > uint64(len(di.uncompressed)) {
 		return errDocValueOffsets
 	}
-	uncompressed := di.uncompressed[start:end]
+	visitValues(di.field, di.uncompressed[start:end], visitor)
+	return nil
+}
+
+func visitValues(field string, uncompressed []byte, visitor index.DocValueVisitor) {
 	for {
 		i := bytes.IndexByte(uncompressed, index.DocValueTermSeparator)
 		if i < 0 {
 			break
 		}
 
-		visitor(di.field, uncompressed[0:i])
+		visitor(field, uncompressed[0:i])
 		uncompressed = uncompressed[i+1:]
 	}
-
-	return nil
 }
 
 func (di *docValueReader) getDocValueLocs(docNum uint64) (uint64, uint64) {
@@ -285,10 +289,8 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 		dvs = &docVisitState{segment: sb}
 	}
 
-	var initDvReaders bool
 	if dvs.dvrs == nil {
 		dvs.dvrs = make([]*docValueReader, len(sb.fieldsInv))
-		initDvReaders = true
 	}
 
 	var fieldIDPlus1, fieldID uint16
@@ -300,7 +302,7 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 		}
 		fieldID = fieldIDPlus1 - 1
 
-		if initDvReaders {
+		if dvs.dvrs[fieldID] == nil {
 			dvIter = sb.fieldDvReaders[SectionInvertedTextIndex][fieldID]
 			if dvIter != nil {
 				dvs.dvrs[fieldID] = dvIter.cloneInto(dvs.dvrs[fieldID])
@@ -309,6 +311,15 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 
 		dvr = dvs.dvrs[fieldID]
 		if dvr != nil {
+			if field == blugeidx.IDFieldName && sb.idValues != nil {
+				handled, err := sb.idValues.visit(sb, dvr, dvs, localDocNum, visitor)
+				if err != nil {
+					return dvs, err
+				}
+				if handled {
+					continue
+				}
+			}
 			if docInChunk != dvr.curChunkNumber() {
 				err := dvr.loadDvChunk(docInChunk, sb)
 				if err != nil {

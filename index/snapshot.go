@@ -620,7 +620,7 @@ func (i *Snapshot) PostingsIterator(term []byte, field string, includeFreq,
 	rv.includeNorm = includeNorm
 	rv.includeTermVectors = includeTermVectors
 	rv.currPosting = nil
-	rv.currID = 0
+	rv.nextID = 0
 	rv.impactState = 0
 
 	if rv.dicts == nil {
