@@ -87,9 +87,11 @@ func (i *postingsIterator) Advance(number uint64) (segment.Posting, error) {
 		if err != nil {
 			return nil, err
 		}
-		// close the current term field reader before replacing it with a new one
-		_ = i.Close()
-		*i = *(i2.(*postingsIterator))
+		// Keep the live receiver out of the pool. Recycle its old state
+		// through the replacement iterator after transferring ownership.
+		other := i2.(*postingsIterator)
+		*i, *other = *other, *i
+		_ = other.Close()
 	}
 	segIndex, ldocNum := i.snapshot.segmentIndexAndLocalDocNumFromGlobal(number)
 	if segIndex >= len(i.snapshot.segment) {
