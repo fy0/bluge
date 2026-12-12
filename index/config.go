@@ -47,6 +47,9 @@ type Config struct {
 
 	MergeBufferSize int
 
+	// PostingCacheBytes bounds decoded scoring columns per snapshot.
+	PostingCacheBytes uint64
+
 	// BackgroundRetryInitialDelay and BackgroundRetryMaxDelay control
 	// exponential backoff for background merge and persistence failures.
 	// Retries continue at the maximum delay until success or writer close.

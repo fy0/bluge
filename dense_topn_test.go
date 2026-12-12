@@ -128,3 +128,53 @@ func TestBlockMaxEssentialTerms(t *testing.T) {
 		t.Fatalf("count %d, scored %d, expected only the first block and high-impact hits", stats.Count(), c.ScoredCandidates())
 	}
 }
+
+func TestDensePruneExactCountAndTies(t *testing.T) {
+	const n = 4096
+	cfg := InMemoryOnlyConfig().WithPostingCacheBytes(1 << 20)
+	w, err := OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	b := NewBatch()
+	for i := range n {
+		text := "alpha"
+		if i%4 == 0 {
+			text += " beta"
+		}
+		if i%3 != 0 {
+			text += " gamma"
+		}
+		b.Insert(NewDocument(fmt.Sprintf("%04d", n-i)).AddField(NewTextField("body", text)))
+	}
+	if err := w.Batch(b); err != nil {
+		t.Fatal(err)
+	}
+	r, err := w.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	alpha := NewTermQuery("alpha").SetField("body")
+	beta := NewTermQuery("beta").SetField("body").SetBoost(20)
+	gamma := NewTermQuery("gamma").SetField("body")
+	and := NewBooleanQuery().AddMust(beta, gamma)
+	or := NewBooleanQuery().AddShould(alpha, beta, gamma).SetMinShould(1)
+	slow := cfg
+	slow.DefaultSimilarity = noImpactSimilarity{cfg.DefaultSimilarity}
+	// An AND must never publish a filtered beta or gamma list for the
+	// next OR. The decreasing IDs keep replacing earlier equal scores.
+	for _, q := range []Query{and, or, and, or} {
+		req := NewTopNSearch(13, q).SetFrom(5).SortBy([]string{"-_score", "_id"}).WithStandardAggregations()
+		want, ref, _ := collectRankedHits(t, r, slow, req)
+		got, stats, c := collectRankedHits(t, r, cfg, req)
+		if !stats.CountIsExact() || stats.Count() != ref.Count() || !reflect.DeepEqual(got, want) ||
+			stats.Metric("max_score") != ref.Metric("max_score") || c.TotalCandidates() == 0 {
+			t.Fatalf("count %d/%d, hits equal %v", stats.Count(), ref.Count(), reflect.DeepEqual(got, want))
+		}
+		if q == or && (stats.Count() != n || c.ScoredCandidates() >= n/2 || r.reader.PostingCacheBytes() == 0) {
+			t.Fatalf("count %d, scored %d, cached bytes %d", stats.Count(), c.ScoredCandidates(), r.reader.PostingCacheBytes())
+		}
+	}
+}

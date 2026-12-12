@@ -6,9 +6,11 @@ package searcher
 import (
 	"context"
 	"errors"
+	"math"
 	"math/rand"
 	"testing"
 
+	"github.com/fy0/bluge/search"
 	"github.com/fy0/bluge/search/similarity"
 	"github.com/fy0/bluge/segment"
 )
@@ -66,5 +68,54 @@ func TestDenseFillPropagatesErrors(t *testing.T) {
 	_, _, err := term.fill(0)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("batch error: %v", err)
+	}
+}
+
+func TestDensePruneNestedBounds(t *testing.T) {
+	// (2 * (A AND B) OR C) * 0.5, with a permanently missing fourth
+	// input. A stale value from the last WAND block must not revive it.
+	p := wandPlan{
+		values: make([]wandValue, 6),
+		groups: []wandGroup{
+			{inputs: []int{0, 1}, output: 2, minimum: 2, boost: 2},
+			{inputs: []int{2, 3, 4}, output: 5, minimum: 1, boost: 0.5},
+		},
+	}
+	p.values[4] = wandValue{score: 999, matched: true}
+	for slot, weight := range map[int]float64{0: 1, 1: 2, 3: 10} {
+		bm := similarity.NewBM25Scorer(weight, 0, 0, 1, search.NewExplanation(1, "idf"))
+		p.cursors = append(p.cursors, wandTermCursor{slot: slot, blockScorer: bm})
+	}
+	l := p.limits()
+	if l.n != 3 || l.limits[0].slot != 3 ||
+		math.Abs(l.limits[0].without-3) > 1e-12 || math.Abs(l.limits[1].without-5) > 1e-12 {
+		t.Fatalf("unexpected limits %+v", l)
+	}
+	var w denseWindow
+	w.masks[0], w.masks[1], w.masks[3] = 0b0111, 0b1011, 0b1110
+	for _, tc := range []struct {
+		floor float64
+		want  uint64
+	}{
+		{l.limits[0].without, 0b1111}, // a tie can still win by ID
+		{math.Nextafter(l.limits[0].without, math.Inf(1)), 0b1110},
+		{6, 0b0010},
+	} {
+		if got := l.filter(&w, 0b1111, tc.floor); got != tc.want {
+			t.Fatalf("floor %g: got %b, want %b", tc.floor, got, tc.want)
+		}
+	}
+	w.masks[3] = 0
+	if l.filter(&w, 0b1111, 4) != 0 {
+		t.Fatal("a required term is absent")
+	}
+	p.groups[0].boost = -1
+	if p.limits().n != 0 {
+		t.Fatal("pruned with a negative group boost")
+	}
+	p.groups[0].boost = 2
+	p.cursors[0].blockScorer = overriddenBM25{}
+	if p.limits().n != 0 {
+		t.Fatal("used a bound inherited by a custom scorer")
 	}
 }

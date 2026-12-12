@@ -35,6 +35,7 @@ type postingsIterator struct {
 	currPosting        segment.Posting
 	nextID             uint64 // first target that does not require rewinding
 	impactState        int8
+	intersected        bool
 	recycle            bool
 }
 

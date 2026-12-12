@@ -79,6 +79,15 @@ func (config Config) WithSearchParallelism(n int) Config {
 	return config
 }
 
+// WithPostingCacheBytes sets an estimated byte budget per active snapshot
+// for decoded frequencies and lengths of frequent terms in dense Boolean
+// searches. Columns fill on demand without eviction until snapshot close.
+// The default is zero (disabled). Allocator overhead can exceed the budget.
+func (config Config) WithPostingCacheBytes(n uint64) Config {
+	config.indexConfig.PostingCacheBytes = n
+	return config
+}
+
 func (config Config) WithValidateSegmentCRC(validate bool) Config {
 	config.indexConfig = config.indexConfig.WithValidateSegmentCRC(validate)
 	return config

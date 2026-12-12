@@ -56,8 +56,9 @@ type Snapshot struct {
 	m    sync.Mutex // Protects the fields that follow.
 	refs int64
 
-	poolMu sync.Mutex
-	idle   []*postingsIterator
+	poolMu  sync.Mutex
+	idle    []*postingsIterator
+	columns postingColumns
 }
 
 func (i *Snapshot) Epoch() uint64 { return i.epoch }
@@ -80,6 +81,7 @@ func (i *Snapshot) decRef() (err error) {
 	i.m.Lock()
 	i.refs--
 	if i.refs == 0 {
+		i.columns.close()
 		for _, s := range i.segment {
 			if s != nil && s.segment != nil {
 				err2 := s.segment.DecRef()
@@ -98,7 +100,7 @@ func (i *Snapshot) Close() error {
 }
 
 func (i *Snapshot) Size() int {
-	return i.size
+	return i.size + int(i.columns.bytes.Load())
 }
 
 func (i *Snapshot) updateSize() {
@@ -624,6 +626,7 @@ func (i *Snapshot) PostingsIterator(term []byte, field string, includeFreq,
 	rv.currPosting = nil
 	rv.nextID = 0
 	rv.impactState = 0
+	rv.intersected = false
 
 	if rv.dicts == nil {
 		rv.dicts = make([]segment.Dictionary, len(i.segment))

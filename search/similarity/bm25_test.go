@@ -2,8 +2,10 @@ package similarity
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 
+	"github.com/fy0/bluge/search"
 	segment "github.com/fy0/bluge/segment"
 )
 
@@ -19,6 +21,46 @@ func (s *testCollectionStats) SumTotalTermFrequency() uint64 { return s.totalTF 
 func (s *testCollectionStats) Merge(segment.CollectionStats) {}
 
 type testTermStats uint64
+
+func TestBM25MaxRawScore(t *testing.T) {
+	rng := rand.New(rand.NewSource(52))
+	factor := func() float64 { return math.Ldexp(0.5+rng.Float64()/2, rng.Intn(256)-127) }
+	for _, mode := range []bm25Mode{bm25Standard, bm25Bleve} {
+		for i := range 5000 {
+			b := newBM25ScorerMode(1, factor(), rng.Float64(), factor(), search.NewExplanation(factor(), "idf"), mode)
+			b.queryWeight = factor()
+			if i%2 == 0 {
+				b.b = 1 // norm zero attains the saturation limit
+			}
+			upper, ok := b.MaxRawScore()
+			if !ok || math.IsInf(upper, 0) {
+				t.Fatalf("missing finite bound: %+v", b)
+			}
+			for _, tf := range []int{1, rng.Int() | 1, math.MaxInt} {
+				for _, norm := range []uint64{0, 1, rng.Uint64(), math.MaxUint64} {
+					if score := b.ScoreRawNorm(tf, norm); !(score >= 0 && score <= upper) {
+						t.Fatalf("score %g exceeds %g, tf %d, norm %d, scorer %+v", score, upper, tf, norm, b)
+					}
+				}
+			}
+		}
+	}
+	for _, x := range []float64{math.Inf(1), math.NaN(), -1, 0x1p130} {
+		b := NewBM25Scorer(1, 1, 1, 1, search.NewExplanation(1, "idf"))
+		for _, param := range []*float64{&b.k1, &b.b, &b.avgDocLen, &b.weight} {
+			*param = x
+			if _, ok := b.MaxRawScore(); ok {
+				t.Fatalf("accepted unsafe parameter: %+v", b)
+			}
+			*param = 1
+		}
+	}
+	b := newBM25ScorerMode(1, 1, 1, 1, search.NewExplanation(1, "idf"), bm25Bleve)
+	b.SetQueryNorm(math.SmallestNonzeroFloat64)
+	if _, ok := b.MaxRawScore(); ok {
+		t.Fatal("accepted a subnormal query weight")
+	}
+}
 
 func (s testTermStats) DocumentFrequency() uint64 { return uint64(s) }
 

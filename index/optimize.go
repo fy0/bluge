@@ -68,9 +68,35 @@ type optimizeConjunction struct {
 	tfrs []*postingsIterator
 }
 
+// DenseConjunction returns the in-place optimization to use only if the
+// caller chooses scalar traversal. Intersecting these lists up front
+// disables sequential batch decoding, and dense scoring already intersects
+// their masks. Sparse lists still benefit from pre-intersection.
+func (o *optimizeConjunction) DenseConjunction() func() {
+	last := len(o.snapshot.segment) - 1
+	if last < 0 {
+		return nil
+	}
+	docs := o.snapshot.offsets[last] + o.snapshot.segment[last].segment.Count()
+	if docs < 1024 {
+		return nil
+	}
+	for _, it := range o.tfrs {
+		if it.Count()*8 < docs || it.PostingBatchReader() == nil {
+			return nil
+		}
+	}
+	return o.intersect
+}
+
 func (o *optimizeConjunction) Finish() (segment.PostingsIterator, error) {
+	o.intersect()
+	return nil, nil
+}
+
+func (o *optimizeConjunction) intersect() {
 	if len(o.tfrs) <= 1 {
-		return nil, nil
+		return
 	}
 
 	for i := range o.snapshot.segment {
@@ -103,11 +129,10 @@ func (o *optimizeConjunction) Finish() (segment.PostingsIterator, error) {
 			itr, ok := tfr.iterators[i].(segment.OptimizablePostingsIterator)
 			if ok && itr.ActualBitmap() != nil {
 				itr.ReplaceActual(bm)
+				tfr.intersected = true
 			}
 		}
 	}
-
-	return nil, nil
 }
 
 // ----------------------------------------------------------------

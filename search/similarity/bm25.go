@@ -147,6 +147,29 @@ func (b *BM25Scorer) ScoreRawNorm(freq int, normBits uint64) float64 {
 	return b.score(freq, float64(normBits))
 }
 
+// MaxRawScore bounds this term over all positive frequencies and unsigned
+// lengths. With the usual parameters the denominator is at least tf (or
+// sqrt(tf) in Bleve mode). Decline unusual parameters and extreme weights.
+func (b *BM25Scorer) MaxRawScore() (float64, bool) {
+	if !(b.b >= 0 && b.b <= 1 && b.k1 >= 0 && b.k1 <= 0x1p128 &&
+		b.avgDocLen >= 0x1p-128 && b.avgDocLen <= 0x1p128) {
+		return 0, false
+	}
+	a, f, q := b.weight, b.k1+1, 1.0
+	if b.mode == bm25Bleve {
+		a, f, q = b.idf.Value, b.k1, b.queryWeight
+	}
+	// Keep all numerator products normal even for a 64-bit frequency.
+	// The margin covers rounding both the bound and the score (at most
+	// four multiplications/divisions with relative error <= 2^-52 each).
+	for _, x := range [...]float64{a, f, q} {
+		if !(x >= 0x1p-128 && x <= 0x1p128) {
+			return 0, false
+		}
+	}
+	return a * f * q * (1 + 0x1p-46), true
+}
+
 // ScoreImpactUpperBound evaluates every non-dominated pair persisted for a
 // block using the same arithmetic as document scoring.
 func (b *BM25Scorer) ScoreImpactUpperBound(impacts []segment.Impact) float64 {

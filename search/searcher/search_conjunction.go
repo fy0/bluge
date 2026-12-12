@@ -25,6 +25,7 @@ type ConjunctionSearcher struct {
 	currs       []*search.DocumentMatch
 	maxIDIdx    int
 	initialized bool
+	intersect   func()
 	options     search.SearcherOptions
 	scorer      search.CompositeScorer
 }
@@ -58,10 +59,9 @@ func NewConjunctionSearcher(indexReader search.Reader,
 
 	// attempt push-down conjunction optimization when there's >1 searchers
 	if len(searchers) > 1 {
-		rv, err := optimizeCompositeSearcher("conjunction",
-			indexReader, searchers, options)
-		if err != nil || rv != nil {
-			return rv, err
+		optimized, err := optimizeOrDefer("conjunction", indexReader, searchers, options, &rv)
+		if err != nil || optimized != nil {
+			return optimized, err
 		}
 	}
 
@@ -94,6 +94,10 @@ func (s *ConjunctionSearcher) Size() int {
 }
 
 func (s *ConjunctionSearcher) initSearchers(ctx *search.Context) error {
+	if s.intersect != nil {
+		s.intersect()
+		s.intersect = nil
+	}
 	var err error
 	// get all searchers pointing at their first match
 	for i, searcher := range s.searchers {

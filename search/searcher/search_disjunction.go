@@ -80,6 +80,11 @@ const (
 func optimizeCompositeSearcher(optimizationKind string,
 	indexReader search.Reader, qsearchers []search.Searcher,
 	options search.SearcherOptions) (search.Searcher, error) {
+	return optimizeOrDefer(optimizationKind, indexReader, qsearchers, options, nil)
+}
+
+func optimizeOrDefer(optimizationKind string, indexReader search.Reader, qsearchers []search.Searcher,
+	options search.SearcherOptions, conjunction *ConjunctionSearcher) (search.Searcher, error) {
 	var octx segment.OptimizableContext
 	for _, searcher := range qsearchers {
 		o, ok := searcher.(segment.Optimizable)
@@ -98,6 +103,13 @@ func optimizeCompositeSearcher(optimizationKind string,
 		}
 	}
 
+	if conjunction != nil && len(qsearchers) <= denseTerms && rawScoring(options) {
+		if d, ok := octx.(interface{ DenseConjunction() func() }); ok {
+			if conjunction.intersect = d.DenseConjunction(); conjunction.intersect != nil {
+				return nil, nil
+			}
+		}
+	}
 	optimized, err := octx.Finish()
 	if err != nil || optimized == nil {
 		return nil, err
