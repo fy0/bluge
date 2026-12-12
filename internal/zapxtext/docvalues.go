@@ -281,14 +281,8 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 		return dvsIn, nil
 	}
 	dvs, ok := dvsIn.(*docVisitState)
-	if !ok || dvs == nil {
-		dvs = &docVisitState{}
-	} else {
-		if dvs.segment != sb {
-			dvs.segment = sb
-			dvs.dvrs = nil
-			dvs.bytesRead = 0
-		}
+	if !ok || dvs == nil || dvs.segment != sb {
+		dvs = &docVisitState{segment: sb}
 	}
 
 	var initDvReaders bool

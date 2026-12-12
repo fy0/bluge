@@ -16,8 +16,10 @@ package collector
 
 import (
 	"context"
+	"math"
 
 	"github.com/fy0/bluge/search"
+	"github.com/fy0/bluge/search/aggregations"
 )
 
 type collectorStore interface {
@@ -155,27 +157,28 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 	hc.neededFields = append(hc.neededFields, aggs.Fields()...)
 	bucket := search.NewBucket("", aggs)
 
-	if hc.scoreSort && hc.searchAfter == nil && len(aggs) == 0 {
-		if provider, ok := searcher.(search.RawTopNProvider); ok {
-			raw, used, rawErr := provider.RawTopN(ctx, searchContext, hc.size+hc.skip)
-			if rawErr != nil {
-				return nil, rawErr
-			}
-			if used {
-				hc.scoredCandidates = raw.ScoredCandidates
-				hc.totalCandidates = raw.TotalCandidates
-				return hc.finishRawTopN(raw.Matches, searchContext, bucket), nil
-			}
+	var perHit *search.Bucket
+	var summarize func(uint64, float64)
+	if len(aggs) > 0 {
+		summarize = aggregations.ScoreSummary(bucket)
+		if summarize == nil {
+			perHit = bucket
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if hc.scoreSort && hc.searchAfter == nil && perHit == nil {
+		it, err := hc.tryRawTopN(ctx, searchContext, searcher, bucket, summarize)
+		if err != nil || it != nil {
+			return it, err
 		}
 	}
 
 	var hitNumber int
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-		next, err = searcher.Next(searchContext)
-	}
+	maxScore := math.Inf(-1)
+	scoreFirst := perHit == nil && len(hc.sort) > 1 && hc.sort[:1].IsScoreDescending()
+	next, err = searcher.Next(searchContext)
 	for err == nil && next != nil {
 		if hitNumber%CheckDoneEvery == 0 {
 			select {
@@ -187,9 +190,15 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 
 		hitNumber++
 		next.HitNumber = hitNumber
+		if summarize != nil && next.Score > maxScore {
+			maxScore = next.Score
+		}
 
-		err = hc.collectSingle(searchContext, next, bucket)
-		if err != nil {
+		// Ties still need every sort key. A strictly lower score can never
+		// overtake an already rejected hit, even with a better secondary key.
+		if scoreFirst && hc.lowestMatchOutsideResults != nil && next.Score < hc.lowestMatchOutsideResults.Score {
+			searchContext.DocumentMatchPool.Put(next)
+		} else if err = hc.collectSingle(searchContext, next, perHit); err != nil {
 			return nil, err
 		}
 
@@ -199,6 +208,9 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 		return nil, err
 	}
 
+	if summarize != nil {
+		summarize(uint64(hitNumber), maxScore)
+	}
 	bucket.Finish()
 
 	// finalize actual results
@@ -214,6 +226,32 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 		err:     nil,
 	}
 	return rv, nil
+}
+
+func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.Context,
+	searcher search.Collectible, bucket *search.Bucket, summarize func(uint64, float64)) (search.DocumentMatchIterator, error) {
+	provider, ok := searcher.(search.RawTopNProvider)
+	if !ok {
+		return nil, nil
+	}
+	// TotalCandidates may double-count documents matching multiple terms.
+	// A summary requires an exact count and at least one slot for the maximum.
+	counter, exact := searcher.(interface{ ExactMatchCount() uint64 })
+	size := hc.size + hc.skip
+	if summarize != nil && (!exact || size <= 0) {
+		return nil, nil
+	}
+	raw, used, err := provider.RawTopN(ctx, searchContext, size)
+	if err != nil || !used {
+		return nil, err
+	}
+	if summarize != nil && len(raw.Matches) > 0 {
+		// Read the best hit before applying the offset.
+		summarize(counter.ExactMatchCount(), raw.Matches[0].Score)
+	}
+	hc.scoredCandidates = raw.ScoredCandidates
+	hc.totalCandidates = raw.TotalCandidates
+	return hc.finishRawTopN(raw.Matches, searchContext, bucket), nil
 }
 
 func (hc *TopNCollector) finishRawTopN(matches search.DocumentMatchCollection,
@@ -257,7 +295,9 @@ func (hc *TopNCollector) collectSingle(ctx *search.Context, d *search.DocumentMa
 	}
 
 	// calculate aggregations
-	bucket.Consume(d)
+	if bucket != nil {
+		bucket.Consume(d)
+	}
 
 	// support search after based pagination,
 	// if this hit is <= the search after sort key
@@ -267,6 +307,7 @@ func (hc *TopNCollector) collectSingle(ctx *search.Context, d *search.DocumentMa
 		// but we want to allow for exact match, so we pretend
 		hc.searchAfter.HitNumber = d.HitNumber
 		if hc.sort.Compare(d, hc.searchAfter) <= 0 {
+			ctx.DocumentMatchPool.Put(d)
 			return nil
 		}
 	}
@@ -293,6 +334,8 @@ func (hc *TopNCollector) collectSingle(ctx *search.Context, d *search.DocumentMa
 				tmp := hc.lowestMatchOutsideResults
 				hc.lowestMatchOutsideResults = removed
 				ctx.DocumentMatchPool.Put(tmp)
+			} else {
+				ctx.DocumentMatchPool.Put(removed)
 			}
 		}
 	}

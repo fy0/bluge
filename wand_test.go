@@ -16,6 +16,7 @@ import (
 
 	"github.com/fy0/bluge/index/mergeplan"
 	"github.com/fy0/bluge/search"
+	"github.com/fy0/bluge/search/aggregations"
 	"github.com/fy0/bluge/search/collector"
 	"github.com/fy0/bluge/search/similarity"
 	"github.com/fy0/bluge/segment"
@@ -98,6 +99,55 @@ func TestBM25RawTopNMatchesBaselineAndSkipsCandidates(t *testing.T) {
 		t.Fatal("baseline unexpectedly used Raw Top-N")
 	}
 
+	for _, tc := range []struct {
+		query         Query
+		size, from    int
+		override, raw bool
+	}{
+		{NewTermQuery("alpha").SetField("body"), 5, 64, false, true},
+		{NewTermQuery("alpha").SetField("body"), 0, 0, false, false},
+		{NewTermQuery("alpha").SetField("body"), 5, 0, true, false},
+		// The two posting lists overlap, so adding their counts is incorrect.
+		{NewMatchQuery("alpha padding").SetField("body"), 5, 0, false, false},
+	} {
+		req := NewTopNSearch(tc.size, tc.query).SetFrom(tc.from).WithStandardAggregations()
+		if tc.override {
+			req.AddAggregation("max_score", aggregations.Sum(search.DocumentScore()))
+		}
+		full, err := reader.Search(context.Background(), NewTopNSearch(tc.size, tc.query).
+			SetFrom(tc.from).WithStandardAggregations().ExplainScores())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := req.Searcher(reader.reader, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := req.Collector().(*collector.TopNCollector)
+		it, err := c.Collect(context.Background(), req.Aggregations(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (c.TotalCandidates() > 0) != tc.raw || it.Aggregations().Count() != 1000 {
+			t.Fatalf("%+v: raw candidates %d, count %d", tc, c.TotalCandidates(), it.Aggregations().Count())
+		}
+		if tc.raw && c.ScoredCandidates() >= 1000 {
+			t.Fatal("expected block skipping with exact aggregations")
+		}
+		got, want := it.Aggregations().Metric("max_score"), full.Aggregations().Metric("max_score")
+		if (!tc.override && got != want) || (tc.override && got <= want) {
+			t.Fatalf("%+v: metric %v, full max %v", tc, got, want)
+		}
+		for i := 0; i < tc.size; i++ {
+			hit, err := it.Next()
+			wantHit, fullErr := full.Next()
+			if err != nil || fullErr != nil || hit == nil || wantHit == nil ||
+				hit.Number != wantHit.Number || hit.Score != wantHit.Score {
+				t.Fatalf("%+v hit %d: got %v (%v), want %v (%v)", tc, i, hit, err, wantHit, fullErr)
+			}
+		}
+	}
+
 	for run := 0; run < 2; run++ {
 		got, fastCollector := collectWANDTestHits(t, reader, config)
 		if len(got) != len(baseline) {
@@ -178,6 +228,14 @@ func TestBM25RawTopNExactAcrossSegmentsAndDeletions(t *testing.T) {
 	}
 	if !sawDeletion {
 		t.Fatal("expected logical deletions in snapshot")
+	}
+	req := NewTopNSearch(5, NewTermQuery("alpha").SetField("body")).WithStandardAggregations()
+	it, err := reader.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := it.Aggregations().Count(); got != 10*256+40-10 {
+		t.Fatalf("unexpected live count after deletion and replacement: %d", got)
 	}
 
 	modes := []search.Similarity{

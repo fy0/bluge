@@ -21,9 +21,10 @@ import (
 )
 
 type SingleValueMetric struct {
-	src     search.NumericValuesSource
-	init    float64
-	compute SingleValueCalculatorFunc
+	src      search.NumericValuesSource
+	init     float64
+	compute  SingleValueCalculatorFunc
+	maxScore bool
 }
 
 func Sum(src search.NumericValuesSource) *SingleValueMetric {
@@ -52,9 +53,11 @@ func Max(src search.NumericValuesSource) *SingleValueMetric {
 }
 
 func MaxStartingAt(src search.NumericValuesSource, initial float64) *SingleValueMetric {
+	_, score := src.(*search.ScoreSource)
 	return &SingleValueMetric{
-		init: initial,
-		src:  src,
+		init:     initial,
+		src:      src,
+		maxScore: score,
 		compute: func(s *SingleValueCalculator, val float64) {
 			if val > s.val {
 				s.val = val
@@ -69,9 +72,10 @@ func (s *SingleValueMetric) Fields() []string {
 
 func (s *SingleValueMetric) Calculator() search.Calculator {
 	rv := &SingleValueCalculator{
-		val:     s.init,
-		src:     s.src,
-		compute: s.compute,
+		val:      s.init,
+		src:      s.src,
+		compute:  s.compute,
+		maxScore: s.maxScore,
 	}
 	return rv
 }
@@ -79,9 +83,39 @@ func (s *SingleValueMetric) Calculator() search.Calculator {
 type SingleValueCalculatorFunc func(*SingleValueCalculator, float64)
 
 type SingleValueCalculator struct {
-	src     search.NumericValuesSource
-	val     float64
-	compute SingleValueCalculatorFunc
+	src      search.NumericValuesSource
+	val      float64
+	compute  SingleValueCalculatorFunc
+	maxScore bool
+}
+
+// ScoreSummary returns a function that consumes an exact hit count and maximum
+// score in one step. A nil result means the bucket needs individual matches.
+// Check calculators, not aggregation names, which callers may override.
+func ScoreSummary(bucket *search.Bucket) func(uint64, float64) {
+	for _, calc := range bucket.Aggregations() {
+		switch c := calc.(type) {
+		case *DurationCalculator:
+			// Only Finish observes the clock.
+		case *SingleValueCalculator:
+			if c.src != countSource && !c.maxScore {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return func(count uint64, maxScore float64) {
+		for _, calc := range bucket.Aggregations() {
+			if c, ok := calc.(*SingleValueCalculator); ok {
+				if c.maxScore {
+					c.compute(c, maxScore)
+				} else {
+					c.compute(c, float64(count))
+				}
+			}
+		}
+	}
 }
 
 func (s *SingleValueCalculator) Consume(d *search.DocumentMatch) {

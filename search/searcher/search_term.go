@@ -108,6 +108,12 @@ func (s *TermSearcher) Count() uint64 {
 	return s.reader.Count()
 }
 
+// ExactMatchCount is available before scoring because each live posting
+// represents one distinct matching document.
+func (s *TermSearcher) ExactMatchCount() uint64 {
+	return s.reader.Count()
+}
+
 func (s *TermSearcher) QueryNormWeight() (float64, bool) {
 	weighted, ok := s.scorer.(queryNormScorer)
 	if !ok {

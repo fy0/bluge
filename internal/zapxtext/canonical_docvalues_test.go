@@ -49,7 +49,8 @@ func TestCanonicalNumericDocValues(t *testing.T) {
 	}
 	sb := segment
 	counts := map[string]int{}
-	_, err = sb.VisitDocValues(0, []string{"price", "raw"}, func(field string, _ []byte) {
+	fields := []string{"price", "raw"}
+	state, err := sb.VisitDocValues(0, fields, func(field string, _ []byte) {
 		counts[field]++
 	}, nil)
 	if err != nil {
@@ -60,5 +61,12 @@ func TestCanonicalNumericDocValues(t *testing.T) {
 	}
 	if counts["raw"] != 2 {
 		t.Fatalf("expected both raw docvalues, got %d", counts["raw"])
+	}
+	state, err = sb.VisitDocValues(0, fields, discardDocValue, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.BytesRead() != 0 {
+		t.Fatal("second visit reloaded the same doc value chunk")
 	}
 }
