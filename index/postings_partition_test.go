@@ -42,6 +42,9 @@ func TestPostingsPartitionBoundsAndReuse(t *testing.T) {
 	if owner.PartitionCount(r) != 5 || owner.PartitionCount(&Snapshot{}) != 0 || owner.PartitionWeight(2) != 0 {
 		t.Fatal("wrong partition eligibility or missing term weight")
 	}
+	if empty := owner.Partition(2, 3); empty.Count() != 0 {
+		t.Fatal("partition counted the first segment instead of the empty middle segment")
+	}
 	middle := owner.Partition(1, 4).(*partitionIterator)
 	if middle.Count() != 2 || middle.PartitionCount(r) != 0 {
 		t.Fatal("unexpected view count or nested partition")
@@ -71,6 +74,9 @@ func TestPostingsPartitionBoundsAndReuse(t *testing.T) {
 	}
 	if hit, err := middle.Advance(4); err != nil || hit != nil {
 		t.Fatalf("seek crossed upper bound: %v %v", hit, err)
+	}
+	if middle.Count() != 2 || owner.Count() != 4 {
+		t.Fatal("advancing a partition changed the original live term counts")
 	}
 	if err := middle.Close(); err != nil {
 		t.Fatal(err)

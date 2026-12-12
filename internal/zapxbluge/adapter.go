@@ -322,7 +322,15 @@ func (p *postingsListAdapter) Iterator(includeFreq, includeNorm, includeLocation
 		itr = &postingsIteratorAdapter{}
 	}
 	inner := p.inner.Iterator(includeFreq, includeNorm, includeLocations, itr.inner)
-	*itr = postingsIteratorAdapter{inner: inner.(*zapxtext.PostingsIterator), count: p.inner.Count()}
+	*itr = postingsIteratorAdapter{inner: inner.(*zapxtext.PostingsIterator)}
+	// The new iterator already removed deleted rows. Capture its count
+	// before a query can narrow the bitmap with ReplaceActual.
+	if live := itr.inner.ActualBitmap(); live != nil {
+		itr.count = live.GetCardinality()
+	} else {
+		// Singletons, empty lists and decoder errors may lack a bitmap.
+		itr.count = p.inner.Count()
+	}
 	return itr, nil
 }
 
@@ -375,6 +383,9 @@ func (p *postingsIteratorAdapter) Empty() bool {
 func (p *postingsIteratorAdapter) Count() uint64 {
 	return p.count
 }
+
+// LiveTermCount stays constant through advances and AND intersections.
+func (p *postingsIteratorAdapter) LiveTermCount() uint64 { return p.count }
 
 func (p *postingsIteratorAdapter) HasImpacts() bool {
 	return p.inner.HasImpacts()

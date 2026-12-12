@@ -12,6 +12,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	bleveindex "github.com/blevesearch/bleve_index_api"
 
 	blugeseg "github.com/fy0/bluge/segment"
@@ -83,6 +84,50 @@ func matchingTermTestDoc(t *testing.T, id, field, value string) blugeseg.Documen
 		t.Fatal(err)
 	}
 	return &exporterTestDocument{native: doc}
+}
+
+func TestLiveTermCountAfterDeletesAndIntersection(t *testing.T) {
+	seg, _, err := New([]blugeseg.Document{
+		matchingTermTestDoc(t, "a", "color", "red"),
+		matchingTermTestDoc(t, "b", "color", "red"),
+		matchingTermTestDoc(t, "c", "color", "red"),
+		matchingTermTestDoc(t, "d", "color", "blue"),
+	}, nil, blugeseg.BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := seg.Dictionary("color")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var list blugeseg.PostingsList
+	var it blugeseg.PostingsIterator
+	for _, tc := range []struct {
+		term string
+		drop *roaring.Bitmap
+		want uint64
+	}{
+		{"red", roaring.BitmapOf(1, 3), 2}, {"blue", roaring.BitmapOf(3), 0},
+		{"red", roaring.BitmapOf(0, 1, 2), 0}, {"absent", nil, 0},
+		{"blue", nil, 1}, {"red", nil, 3},
+	} {
+		list, err = d.PostingsList([]byte(tc.term), tc.drop, list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		it, err = list.Iterator(true, true, false, it)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := it.(*postingsIteratorAdapter)
+		if p.ActualBitmap() != nil {
+			p.ReplaceActual(roaring.New())
+		}
+		if p.LiveTermCount() != tc.want || p.Count() != list.Count() || p.Empty() != (tc.want == 0) {
+			t.Fatalf("%s: count %d, list %d, want %d", tc.term, p.Count(), list.Count(), tc.want)
+		}
+	}
 }
 
 func TestDocsMatchingTerms(t *testing.T) {

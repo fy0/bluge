@@ -158,8 +158,15 @@ func (i *postingsIterator) Advance(number uint64) (segment.Posting, error) {
 
 func (i *postingsIterator) Count() uint64 {
 	var rv uint64
-	for _, posting := range i.postings {
-		rv += posting.Count()
+	// Partition views keep the iterator prefix for global segment
+	// numbering, but only the corresponding suffix of posting lists.
+	first := len(i.iterators) - len(i.postings)
+	for j, posting := range i.postings {
+		if it, ok := i.iterators[first+j].(interface{ LiveTermCount() uint64 }); ok {
+			rv += it.LiveTermCount()
+		} else {
+			rv += posting.Count()
+		}
 	}
 	return rv
 }
