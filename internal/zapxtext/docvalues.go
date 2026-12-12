@@ -252,7 +252,13 @@ func (di *docValueReader) visitDocValues(docNum uint64,
 	if start > end || end > uint64(len(di.uncompressed)) {
 		return errDocValueOffsets
 	}
-	visitValues(di.field, di.uncompressed[start:end], visitor)
+	values := di.uncompressed[start:end]
+	if di.field == blugeidx.IDFieldName {
+		// Match the compact ID cache's ownership contract on oversized
+		// chunks and on cache exhaustion. The next chunk reuses this buffer.
+		values = bytes.Clone(values)
+	}
+	visitValues(di.field, values, visitor)
 	return nil
 }
 
