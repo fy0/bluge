@@ -18,6 +18,10 @@ also came from different measurement dates.
 
 ## Run the comparison
 
+Use `-notes` to run the [Chinese notes experiment](zhnotes/README.md).
+The 207 synthetic documents, 60 queries and relevance labels are in this
+module. No external checkout or download is needed for that workload.
+
 From this directory, use Go 1.24.6 or later. The nested module pins Bleve
 v2.5.7 and uses the local Bluge checkout. The root module has no additional
 dependencies. These commands use PowerShell.

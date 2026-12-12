@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/blevesearch/bleve/v2/search/query"
 	"github.com/fy0/bluge"
+	"github.com/fy0/bluge/analysis/lang/cjk"
+	"github.com/fy0/bluge/benchmarks/textsearch/zhnotes"
 	"github.com/fy0/bluge/index"
 	"github.com/fy0/bluge/index/mergeplan"
 	"github.com/fy0/bluge/search"
@@ -27,6 +30,7 @@ var (
 	noMerge   = flag.Bool("no-merge", false, "disable Bluge background merge planning")
 	canonical = flag.Bool("canonical", false, "use canonical BM25 in Bluge instead of Bleve-compatible BM25")
 	location  = flag.String("location", "", "query an existing README Bluge index read-only instead of building synthetic indexes")
+	notes     = flag.Bool("notes", false, "use the Chinese notes and 60 graded queries in zhnotes")
 )
 
 func check(err error) {
@@ -41,7 +45,7 @@ type workload struct {
 	minimum int
 }
 
-func (w workload) queries(weighted bool) (bluge.Query, query.Query) {
+func fieldQueries(keys []workload, weighted bool) (bluge.Query, query.Query) {
 	var bs []bluge.Query
 	var vs []query.Query
 	for _, field := range []string{"body", "title"} {
@@ -49,27 +53,38 @@ func (w workload) queries(weighted bool) (bluge.Query, query.Query) {
 		if field == "title" {
 			boost = 2
 		}
-		var bt []bluge.Query
-		var vt []query.Query
-		for _, term := range w.terms {
-			bt = append(bt, bluge.NewTermQuery(term).SetField(field).SetBoost(boost))
-			v := bleve.NewTermQuery(term)
-			v.SetField(field)
-			v.SetBoost(boost)
-			vt = append(vt, v)
+		var bk []bluge.Query
+		var vk []query.Query
+		for _, w := range keys {
+			var bt []bluge.Query
+			var vt []query.Query
+			for _, term := range w.terms {
+				bt = append(bt, bluge.NewTermQuery(term).SetField(field).SetBoost(boost))
+				v := bleve.NewTermQuery(term)
+				v.SetField(field)
+				v.SetBoost(boost)
+				vt = append(vt, v)
+			}
+			switch {
+			case len(bt) == 1:
+				bk = append(bk, bt[0])
+				vk = append(vk, vt[0])
+			case w.minimum == len(bt):
+				bk = append(bk, bluge.NewBooleanQuery().AddMust(bt...))
+				vk = append(vk, bleve.NewConjunctionQuery(vt...))
+			default:
+				bk = append(bk, bluge.NewBooleanQuery().AddShould(bt...).SetMinShould(w.minimum))
+				v := bleve.NewDisjunctionQuery(vt...)
+				v.SetMin(float64(w.minimum))
+				vk = append(vk, v)
+			}
 		}
-		switch {
-		case len(bt) == 1:
-			bs = append(bs, bt[0])
-			vs = append(vs, vt[0])
-		case w.minimum == len(bt):
-			bs = append(bs, bluge.NewBooleanQuery().AddMust(bt...))
-			vs = append(vs, bleve.NewConjunctionQuery(vt...))
-		default:
-			bs = append(bs, bluge.NewBooleanQuery().AddShould(bt...).SetMinShould(w.minimum))
-			v := bleve.NewDisjunctionQuery(vt...)
-			v.SetMin(float64(w.minimum))
-			vs = append(vs, v)
+		if len(keys) == 1 {
+			bs = append(bs, bk[0])
+			vs = append(vs, vk[0])
+		} else {
+			bs = append(bs, bluge.NewBooleanQuery().AddMust(bk...))
+			vs = append(vs, bleve.NewConjunctionQuery(vk...))
 		}
 		if !weighted {
 			return bs[0], vs[0]
@@ -193,6 +208,9 @@ func compare(name string, bq bluge.Query, vq query.Query, readers map[string]*bl
 
 func main() {
 	flag.Parse()
+	if *notes && (*location != "" || *docs < 207) {
+		panic("-notes requires at least 207 documents and cannot be combined with -location")
+	}
 	if min(*rounds, *docs, *batch, *top) < 1 {
 		panic("all numeric arguments must be positive")
 	}
@@ -238,6 +256,24 @@ func main() {
 	check(err)
 	defer open.Close()
 	readers := map[string]*bluge.Reader{"open": open, "writer": writer}
+	if *notes {
+		_, queries := zhnotes.BuildDataset()
+		a := cjk.Analyzer()
+		for _, q := range queries {
+			var keys []workload
+			for _, word := range strings.Fields(q.Text) {
+				var key workload
+				for _, t := range a.Analyze([]byte(word)) {
+					key.terms = append(key.terms, string(t.Term))
+				}
+				key.minimum = (len(key.terms) + 1) / 2
+				keys = append(keys, key)
+			}
+			bq, vq := fieldQueries(keys, true)
+			compare(q.ID+",weighted", bq, vq, readers, bv)
+		}
+		return
+	}
 	mixed := []string{"人工", "智能", "wasm"}
 	for _, w := range []workload{
 		{"frequent", mixed[:1], 1},
@@ -247,7 +283,7 @@ func main() {
 		{"min2", mixed, 2},
 	} {
 		for _, weighted := range []bool{false, true} {
-			bq, vq := w.queries(weighted)
+			bq, vq := fieldQueries([]workload{w}, weighted)
 			fields := "body"
 			if weighted {
 				fields = "weighted"

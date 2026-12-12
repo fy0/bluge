@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 
 	"github.com/blevesearch/bleve/v2"
@@ -9,7 +11,10 @@ import (
 	_ "github.com/blevesearch/bleve/v2/analysis/tokenizer/whitespace"
 	"github.com/fy0/bluge"
 	"github.com/fy0/bluge/analysis"
+	"github.com/fy0/bluge/analysis/lang/cjk"
+	"github.com/fy0/bluge/analysis/token"
 	"github.com/fy0/bluge/analysis/tokenizer"
+	"github.com/fy0/bluge/benchmarks/textsearch/zhnotes"
 )
 
 // Generate identical pre-tokenized fields for both engines. Vary frequency
@@ -31,6 +36,41 @@ func field(i int) string {
 	return s
 }
 
+// Keep the first 207 notes intact. Extra documents are for timing only.
+func noteSource() func(int) (string, string, string) {
+	base, _ := zhnotes.BuildDataset()
+	rng := rand.New(rand.NewPCG(2026, 1212))
+	a := &analysis.Analyzer{
+		Tokenizer: tokenizer.NewUnicodeTokenizer(),
+		TokenFilters: []analysis.TokenFilter{
+			cjk.NewWidthFilter(), token.NewLowerCaseFilter(), cjk.NewBigramFilter(true),
+		},
+	}
+	tokens := func(s string) string {
+		var terms []string
+		for _, t := range a.Analyze([]byte(s)) {
+			terms = append(terms, string(t.Term))
+		}
+		return strings.Join(terms, " ")
+	}
+	pick := func() zhnotes.Doc { return base[rng.IntN(len(base))] }
+	return func(i int) (string, string, string) {
+		if i < len(base) {
+			d := base[i]
+			return "memo:" + d.ID, tokens(d.Title), tokens(d.Content)
+		}
+		d := pick()
+		body := d.Content + "\n" + pick().Content
+		if i%20 == 0 {
+			for range 8 {
+				body += "\n" + pick().Content
+			}
+		}
+		id := strconv.Itoa(i)
+		return "memo:note:" + id, tokens(d.Title), tokens(body + "\n编号 " + id)
+	}
+}
+
 func build(cfg bluge.Config, path string, docs, batch int) {
 	m := bleve.NewIndexMapping()
 	m.ScoringModel = "bm25"
@@ -48,11 +88,16 @@ func build(cfg bluge.Config, path string, docs, batch int) {
 	w, err := bluge.OpenWriter(cfg)
 	check(err)
 	a := &analysis.Analyzer{Tokenizer: tokenizer.NewWhitespaceTokenizer()}
+	source := func(i int) (string, string, string) {
+		return fmt.Sprintf("%09d", docs-i), field(i/7 + 11), field(i)
+	}
+	if *notes {
+		source = noteSource()
+	}
 	for start := 0; start < docs; start += batch {
 		b, v := bluge.NewBatch(), bv.NewBatch()
 		for i := start; i < min(start+batch, docs); i++ {
-			id := fmt.Sprintf("%09d", docs-i)
-			title, body := field(i/7+11), field(i)
+			id, title, body := source(i)
 			b.Insert(bluge.NewDocument(id).AddField(bluge.NewTextField("title", title).WithAnalyzer(a)).
 				AddField(bluge.NewTextField("body", body).WithAnalyzer(a)))
 			check(v.Index(id, map[string]string{"title": title, "body": body}))
