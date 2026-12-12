@@ -59,9 +59,7 @@ func (s *BigramFilter) Filter(input analysis.TokenStream) analysis.TokenStream {
 					curr := r.Value.(*analysis.Token)
 					if token.Start-curr.End != 0 {
 						// not aligned flush
-						flushToken := s.flush(r, &itemsInRing)
-						if flushToken != nil {
-							flushToken.PositionIncr = 1
+						if flushToken := s.flush(r, &itemsInRing); flushToken != nil {
 							rv = append(rv, flushToken)
 						}
 					}
@@ -73,11 +71,7 @@ func (s *BigramFilter) Filter(input analysis.TokenStream) analysis.TokenStream {
 					itemsInRing++
 				}
 				if itemsInRing > 1 && s.outputUnigram {
-					unigram := s.buildUnigram(r, &itemsInRing)
-					if unigram != nil {
-						unigram.PositionIncr = 1
-						rv = append(rv, unigram)
-					}
+					rv = append(rv, unigram(r.Prev().Value.(*analysis.Token)))
 				}
 				bigramToken := s.outputBigram(r, &itemsInRing)
 				if bigramToken != nil {
@@ -89,9 +83,7 @@ func (s *BigramFilter) Filter(input analysis.TokenStream) analysis.TokenStream {
 			}
 		} else {
 			// flush anything already buffered
-			flushToken := s.flush(r, &itemsInRing)
-			if flushToken != nil {
-				flushToken.PositionIncr = 1
+			if flushToken := s.flush(r, &itemsInRing); flushToken != nil {
 				rv = append(rv, flushToken)
 			}
 			// output this token as is
@@ -100,23 +92,17 @@ func (s *BigramFilter) Filter(input analysis.TokenStream) analysis.TokenStream {
 	}
 
 	// deal with possible trailing unigram
-	if itemsInRing == 1 || s.outputUnigram {
-		if itemsInRing == 2 {
-			r = r.Next()
-		}
-		unigram := s.buildUnigram(r, &itemsInRing)
-		if unigram != nil {
-			unigram.PositionIncr = 1
-			rv = append(rv, unigram)
-		}
+	if last := s.flush(r, &itemsInRing); last != nil {
+		rv = append(rv, last)
 	}
 	return rv
 }
 
 func (s *BigramFilter) flush(r *ring.Ring, itemsInRing *int) *analysis.Token {
 	var rv *analysis.Token
-	if *itemsInRing == 1 {
-		rv = s.buildUnigram(r, itemsInRing)
+	// Only the newest character has not yet been emitted as a unigram.
+	if *itemsInRing == 1 || (*itemsInRing == 2 && s.outputUnigram) {
+		rv = unigram(r.Value.(*analysis.Token))
 	}
 	r.Value = nil
 	*itemsInRing = 0
@@ -149,18 +135,9 @@ func (s *BigramFilter) outputBigram(r *ring.Ring, itemsInRing *int) *analysis.To
 	return nil
 }
 
-func (s *BigramFilter) buildUnigram(r *ring.Ring, itemsInRing *int) *analysis.Token {
-	var previous *analysis.Token
-	switch *itemsInRing {
-	case 2:
-		previous = r.Move(-1).Value.(*analysis.Token)
-	case 1:
-		previous = r.Value.(*analysis.Token)
-	default:
-		return nil
-	}
+func unigram(previous *analysis.Token) *analysis.Token {
 	return &analysis.Token{
 		Type: analysis.Single, Term: previous.Term,
-		PositionIncr: 0, Start: previous.Start, End: previous.End,
+		PositionIncr: 1, Start: previous.Start, End: previous.End,
 	}
 }

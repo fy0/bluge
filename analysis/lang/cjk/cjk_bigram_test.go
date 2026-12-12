@@ -19,7 +19,30 @@ import (
 	"testing"
 
 	"github.com/fy0/bluge/analysis"
+	"github.com/fy0/bluge/analysis/tokenizer"
 )
+
+func TestBigramRunBoundaries(t *testing.T) {
+	for _, suffix := range []string{"", " tsstrip.wasm 集成", "Go", " 集成", "，集成"} {
+		const prefix = "TypeScript 语法剥离"
+		for _, singles := range []bool{true, false} {
+			tokenize := func(s string) analysis.TokenStream {
+				return NewBigramFilter(singles).Filter(tokenizer.NewUnicodeTokenizer().Tokenize([]byte(s)))
+			}
+			want := tokenize(prefix)
+			got := tokenize(prefix + suffix)
+			if len(got) < len(want) || !reflect.DeepEqual(got[:len(want)], want) {
+				t.Errorf("suffix %q, unigrams %t: expected prefix %s, got %s", suffix, singles, want, got)
+				continue
+			}
+			last := want[len(want)-1]
+			if singles && (string(last.Term) != "离" || last.Type != analysis.Single ||
+				last.PositionIncr != 1 || last.Start != len(prefix)-len("离") || last.End != len(prefix)) {
+				t.Errorf("unexpected final unigram %v", last)
+			}
+		}
+	}
+}
 
 func TestCJKBigramFilter(t *testing.T) {
 	tests := []struct {
