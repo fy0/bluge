@@ -115,9 +115,11 @@ func (p *PostingsList) Iterator(includeFreq, includeNorm, includeLocs bool,
 
 func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 	rv *PostingsIterator) *PostingsIterator {
+	var all *roaring.IntIterator
 	if rv == nil {
 		rv = &PostingsIterator{}
 	} else {
+		all, _ = rv.all.(*roaring.IntIterator)
 		freqNormReader := rv.freqNormReader
 		if freqNormReader != nil {
 			freqNormReader.reset()
@@ -133,6 +135,7 @@ func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 
 		buf := rv.buf
 		impactDecoder := rv.impactDecoder
+		batch := rv.batch
 
 		*rv = PostingsIterator{} // clear the struct
 
@@ -144,6 +147,11 @@ func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 
 		rv.buf = buf
 		rv.impactDecoder = impactDecoder
+		rv.batch = batch
+		if batch != nil {
+			batch.many = roaring.ManyIntIterator{}
+			batch.deleted = nil
+		}
 		if rv.impactDecoder != nil {
 			rv.impactDecoder.initialized = false
 			rv.impactDecoder.data = nil
@@ -185,8 +193,14 @@ func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 		rv.incrementBytesRead(rv.locReader.getBytesRead())
 	}
 
-	rv.all = p.postings.Iterator()
-	if p.except != nil {
+	if all == nil {
+		all = &roaring.IntIterator{}
+	} else {
+		*all = roaring.IntIterator{}
+	}
+	all.Initialize(p.postings)
+	rv.all = all
+	if p.except != nil && !p.except.IsEmpty() {
 		rv.ActualBM = roaring.AndNot(p.postings, p.except)
 		rv.Actual = rv.ActualBM.Iterator()
 	} else {
@@ -330,9 +344,12 @@ type PostingsIterator struct {
 	buf []byte
 
 	impactDecoder *impactDecoder
+	batch         *batchPostingCursor
 
 	includeFreqNorm bool
 	includeLocs     bool
+	batchActive     bool
+	batchTried      bool
 
 	bytesRead uint64
 }
@@ -342,6 +359,9 @@ var emptyPostingsIterator = &PostingsIterator{}
 func (i *PostingsIterator) Size() int {
 	sizeInBytes := reflectStaticSizePostingsIterator + SizeOfPtr +
 		i.next.Size()
+	if i.batch != nil {
+		sizeInBytes += int(unsafe.Sizeof(*i.batch))
+	}
 	for _, entry := range i.nextLocs {
 		sizeInBytes += entry.Size()
 	}
@@ -540,11 +560,17 @@ func (i *PostingsIterator) Next() (segment.Posting, error) {
 	return i.nextAtOrAfter(0)
 }
 
-// NextBatch is for scoring-only iterators. Use the same document decoder
-// as Next, including deletion filtering and one-hit handling.
+// NextBatch is for scoring-only iterators. Intersections and
+// single hits use the same document decoder as Next.
 func (i *PostingsIterator) NextBatch(dst []blugeseg.RawPosting) (int, error) {
 	if i.includeLocs || (!i.includeFreqNorm && i.postings != nil) {
 		return 0, fmt.Errorf("batch scoring requires frequencies and norms without locations")
+	}
+	if !i.batchTried && len(dst) > 0 && i.Actual != nil {
+		i.startBatch()
+	}
+	if i.batchActive {
+		return i.batch.read(i, dst)
 	}
 	for n := range dst {
 		num, ok, err := i.nextDocNumAtOrAfter(0)
@@ -658,6 +684,9 @@ func (i *PostingsIterator) nextSingleHit(atOrAfter uint64) (uint64, bool, error)
 }
 
 func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, error) {
+	if i.batchActive {
+		i.finishBatch()
+	}
 	if i.initErr != nil {
 		return 0, false, i.initErr
 	}
@@ -899,6 +928,10 @@ func (p *PostingsIterator) ActualBitmap() *roaring.Bitmap {
 }
 
 func (p *PostingsIterator) ReplaceActual(abm *roaring.Bitmap) {
+	if p.batchActive {
+		p.finishBatch()
+	}
+	p.batchTried = true // An intersection can exclude arbitrary postings.
 	p.ActualBM = abm
 	p.Actual = abm.Iterator()
 }

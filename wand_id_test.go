@@ -39,6 +39,9 @@ func TestRawTopNBooleanMatchesFullTraversal(t *testing.T) {
 			if i%3 == 0 {
 				body += " gamma"
 			}
+			if i == 2 || i == 63 || i == 64 || i == 4094 || i%257 == 0 {
+				body += " rare"
+			}
 			if i%4 == 0 {
 				title += " alpha"
 			}
@@ -82,6 +85,10 @@ func TestRawTopNBooleanMatchesFullTraversal(t *testing.T) {
 		{"nested", NewBooleanQuery().AddShould(field("title", 2), field("body", 1)).SetMinShould(1), true},
 		{"both", NewBooleanQuery().AddShould(field("title", 2), field("body", 1)).SetMinShould(2), true},
 		{"missing", NewMatchQuery("alpha beta nope").SetField("body").SetMinShould(2), true},
+		{"mixed", NewMatchQuery("alpha rare").SetField("body"), true},
+		{"mixed-min2", NewMatchQuery("alpha rare").SetField("body").SetMinShould(2), true},
+		{"mixed-nested", NewBooleanQuery().AddShould(field("title", 2), NewTermQuery("rare").SetField("body")), true},
+		{"mixed-and", NewMatchQuery("alpha rare").SetField("body").SetOperator(MatchQueryOperatorAnd), false},
 		{"excluded", NewBooleanQuery().AddShould(field("body", 1)).AddMustNot(NewTermQuery("gamma").SetField("body")), false},
 		{"and", NewMatchQuery("alpha beta").SetField("body").SetOperator(MatchQueryOperatorAnd), true},
 	}

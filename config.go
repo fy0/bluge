@@ -43,6 +43,7 @@ type Config struct {
 	SearchEndFunc   func(size uint64)
 
 	maxConcurrentBatches  int
+	searchParallelism     int
 	maxDocumentInputBytes uint64
 	maxBatchInputBytes    uint64
 	batchStatsEnabled     bool
@@ -66,6 +67,15 @@ func (config Config) WithSegmentVersion(ver uint32) Config {
 
 func (config Config) WithNumAnalysisWorkers(n int) Config {
 	config.indexConfig.NumAnalysisWorkers = n
+	return config
+}
+
+// WithSearchParallelism allows a large BM25 Top-N search to use up to n
+// workers, including its caller. The default (n <= 1) is serial. Concurrent
+// searches share a nonblocking budget. Searches with memory admission
+// callbacks keep their serial estimate.
+func (config Config) WithSearchParallelism(n int) Config {
+	config.searchParallelism = n
 	return config
 }
 

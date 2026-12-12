@@ -57,6 +57,7 @@ type TopNCollector struct {
 	scoreSort                 bool
 	scoredCandidates          uint64
 	totalCandidates           uint64
+	partitions                int
 }
 
 // CheckDoneEvery controls how frequently we check the context deadline
@@ -139,6 +140,9 @@ func (hc *TopNCollector) ScoredCandidates() uint64 { return hc.scoredCandidates 
 
 // TotalCandidates reports the number of postings before block skipping.
 func (hc *TopNCollector) TotalCandidates() uint64 { return hc.totalCandidates }
+
+// Partitions reports the number of parallel partitions used, or zero for serial searches.
+func (hc *TopNCollector) Partitions() int { return hc.partitions }
 
 // Collect goes to the index to find the matching documents
 func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
@@ -258,6 +262,7 @@ func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.C
 	}
 	hc.scoredCandidates = raw.ScoredCandidates
 	hc.totalCandidates = raw.TotalCandidates
+	hc.partitions = raw.Partitions
 	return hc.finishRawTopN(raw.Matches, searchContext, bucket), nil
 }
 

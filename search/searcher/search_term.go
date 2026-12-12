@@ -181,12 +181,28 @@ func (s *TermSearcher) RawTopN(ctx context.Context, searchContext *search.Contex
 
 func (s *TermSearcher) RawTopNWithOptions(ctx context.Context, searchContext *search.Context,
 	opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	// Score-only single terms can often skip nearly every block after the
+	// first few winners. Splitting them would repeatedly reset the threshold.
+	if s.options.Parallelism > 1 && opts.Sort.IsScoreThenID() && rawScoring(s.options) {
+		if total := s.Count(); parallelCandidate(s.options.Parallelism, total, opts) {
+			blocks, ok := s.reader.(segment.ImpactPostingsIterator)
+			scorer, canScore := s.scorer.(impactScorer)
+			if ok && canScore && blocks.HasImpacts() {
+				p := wandPlan{total: total, cursors: []wandTermCursor{{term: s, blocks: blocks, blockScorer: scorer}}}
+				return p.runParallel(ctx, searchContext, opts)
+			}
+		}
+	}
+	return s.rawTopNSerial(ctx, searchContext, opts)
+}
+
+func (s *TermSearcher) rawTopNSerial(ctx context.Context, searchContext *search.Context,
+	opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
 	state := rawTopNState{result: search.RawTopNResult{TotalCandidates: s.ExactMatchCount()},
 		context: searchContext}
 	blockReader, ok := s.reader.(segment.ImpactPostingsIterator)
 	blockScorer, scorerOK := s.scorer.(impactScorer)
-	if !ok || !scorerOK || s.options.Explain ||
-		s.options.IncludeTermVectors || s.options.Score == optionScoringNone {
+	if !ok || !scorerOK || !rawScoring(s.options) {
 		return state.result, false, nil
 	}
 	if !state.init(opts) {

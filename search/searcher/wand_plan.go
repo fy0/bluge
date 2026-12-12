@@ -13,10 +13,11 @@ import (
 // upper bounds. A child contributes one vote to its parent, even when it
 // matched several terms. Keep the original order of floating-point sums.
 type wandPlan struct {
-	cursors []wandTermCursor
-	groups  []wandGroup
-	values  []wandValue
-	total   uint64
+	cursors   []wandTermCursor
+	groups    []wandGroup
+	values    []wandValue
+	total     uint64
+	hasBlocks bool
 }
 
 type wandGroup struct {
@@ -52,8 +53,12 @@ func (p *wandPlan) add(s search.Searcher) (int, bool) {
 		if count == 0 {
 			return p.slot(), true
 		}
-		if !blocks.HasImpacts() {
-			return 0, false
+		if blocks.HasImpacts() {
+			p.hasBlocks = true
+		} else {
+			// Short lists have no impact table. In a mixed plan the next
+			// posting bounds the empty gap before it.
+			blocks = nil
 		}
 		slot := p.slot()
 		p.total += count

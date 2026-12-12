@@ -194,7 +194,13 @@ func (s *TopNSearch) Collector() search.Collector {
 }
 
 func searchOptionsFromConfig(config Config, options SearchOptions) search.SearcherOptions {
+	parallelism := config.searchParallelism
+	// The existing admission estimate covers one collector and search context.
+	if config.SearchStartFunc != nil || config.SearchEndFunc != nil {
+		parallelism = 1
+	}
 	return search.SearcherOptions{
+		Parallelism: parallelism,
 		SimilarityForField: func(field string) search.Similarity {
 			if pfs, ok := config.PerFieldSimilarity[field]; ok {
 				return pfs

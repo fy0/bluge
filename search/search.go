@@ -281,6 +281,7 @@ type RawTopNResult struct {
 	ScoredCandidates uint64
 	TotalCandidates  uint64
 	MatchCount       uint64 // Distinct live hits, possibly partial once CountThreshold is exceeded.
+	Partitions       int    // Zero for serial collection.
 }
 
 // RawTopNProvider is an optional fast path used only by compatible collectors.
@@ -319,6 +320,7 @@ type SearcherOptions struct {
 	Explain            bool
 	IncludeTermVectors bool
 	Score              string
+	Parallelism        int // Maximum workers for eligible Raw Top-N searches.
 }
 
 // Context represents the context around a single search

@@ -130,23 +130,51 @@ func rawTopNContext(ctx context.Context, count uint64) error {
 	return nil
 }
 
+func (c *wandTermCursor) nextBlock(target uint64) (bool, error) {
+	if c.blocks != nil {
+		end, impacts, exists, err := c.blocks.AdvanceShallow(target)
+		if !exists || err != nil {
+			return false, err
+		}
+		c.blockEnd, c.upper = end, math.Inf(1)
+		if len(impacts) > 0 {
+			c.upper = c.blockScorer.ScoreImpactUpperBound(impacts)
+		}
+		return true, nil
+	}
+	// A short list only needs one lookahead. visit already advanced it
+	// unless we skipped the preceding block without counting its matches.
+	if target == 0 || c.posting != nil && c.posting.Number() < target {
+		next, err := c.term.reader.Next()
+		if err != nil || next == nil {
+			return false, err
+		}
+		c.posting = next
+	}
+	if c.posting == nil {
+		return false, nil
+	}
+	if n := c.posting.Number(); n > target {
+		c.blockEnd, c.upper = n-1, 0
+	} else {
+		c.blockEnd, c.upper = n, math.Inf(1)
+	}
+	return true, nil
+}
+
 func (p *wandPlan) blockBounds(target uint64) (uint64, wandValue, error) {
 	end := uint64(math.MaxUint64)
 	active := p.cursors[:0]
 	for _, cursor := range p.cursors {
 		// Other terms often have several blocks within this one's span.
 		if target == 0 || target > cursor.blockEnd {
-			last, impacts, exists, err := cursor.blocks.AdvanceShallow(target)
+			exists, err := cursor.nextBlock(target)
 			if err != nil {
 				return 0, wandValue{}, err
 			}
 			if !exists {
 				p.values[cursor.slot] = wandValue{}
 				continue
-			}
-			cursor.blockEnd, cursor.upper = last, math.Inf(1)
-			if len(impacts) > 0 {
-				cursor.upper = cursor.blockScorer.ScoreImpactUpperBound(impacts)
 			}
 		}
 		end = min(end, cursor.blockEnd)
@@ -269,7 +297,28 @@ func (p *wandPlan) collectBlock(ctx context.Context, state *rawTopNState, end ui
 	}
 }
 
+func (p *wandPlan) denseCandidate() bool {
+	return len(p.cursors) > 1 && len(p.cursors) <= denseTerms &&
+		len(p.groups) > 0 && len(p.values) <= denseSlots && p.total >= 1024
+}
+
 func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
+	// Preserve the ordinary traversal for queries made up entirely of
+	// short lists. No cursor has been advanced yet.
+	if !p.hasBlocks {
+		return search.RawTopNResult{}, false, nil
+	}
+	if p.denseCandidate() && parallelCandidate(p.cursors[0].term.options.Parallelism, p.total, opts) {
+		return p.runParallel(ctx, sc, opts)
+	}
+	return p.runSerial(ctx, sc, opts)
+}
+
+func (s *rawTopNState) needsCount(opts search.RawTopNOptions) bool {
+	return opts.Count && (opts.CountThreshold == 0 || s.result.MatchCount <= opts.CountThreshold)
+}
+
+func (p *wandPlan) runSerial(ctx context.Context, sc *search.Context, opts search.RawTopNOptions) (search.RawTopNResult, bool, error) {
 	state := rawTopNState{context: sc}
 	if opts.Size <= 0 || len(p.cursors) == 0 || !state.init(opts) {
 		return state.result, false, nil
@@ -278,8 +327,7 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 	var target uint64
 	// Sample the initial blocks before trading impact skipping for batch
 	// decoding. Avoid allocating per-clause buffers for small or wide queries.
-	tryDense := len(p.cursors) > 1 && len(p.cursors) <= denseTerms &&
-		len(p.groups) > 0 && len(p.values) <= denseSlots && p.total >= 1024
+	tryDense := p.denseCandidate()
 	var blocks, losing int
 	for len(p.cursors) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -299,8 +347,7 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 		if !score {
 			losing++
 		}
-		needCount := opts.Count && (opts.CountThreshold == 0 || state.result.MatchCount <= opts.CountThreshold)
-		if score || needCount {
+		if score || state.needsCount(opts) {
 			if err := p.advance(target); err != nil {
 				return state.result, true, err
 			}
@@ -309,14 +356,12 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 			}
 			if tryDense && state.visited >= 256 {
 				tryDense = false
-				if score && len(p.cursors) > 1 && losing*8 <= blocks {
-					used, err := p.collectDense(ctx, &state)
-					if err != nil {
-						return state.result, true, err
-					}
-					if used {
-						return state.finish(), true, nil
-					}
+				used, err := p.tryDense(ctx, &state, score, losing, blocks)
+				if err != nil {
+					return state.result, true, err
+				}
+				if used {
+					return state.finish(), true, nil
 				}
 			}
 		}
@@ -326,4 +371,11 @@ func (p *wandPlan) run(ctx context.Context, sc *search.Context, opts search.RawT
 		target = end + 1
 	}
 	return state.finish(), true, nil
+}
+
+func (p *wandPlan) tryDense(ctx context.Context, state *rawTopNState, score bool, losing, blocks int) (bool, error) {
+	if !score || len(p.cursors) < 2 || losing*8 > blocks {
+		return false, nil
+	}
+	return p.collectDense(ctx, state)
 }
