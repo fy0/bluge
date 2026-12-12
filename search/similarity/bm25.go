@@ -17,6 +17,7 @@ package similarity
 import (
 	"fmt"
 	"math"
+	"math/bits"
 
 	segment "github.com/fy0/bluge/segment"
 
@@ -163,20 +164,60 @@ func (b *BM25Scorer) score(freq int, docLen float64) float64 {
 	if freq <= 0 || b.avgDocLen <= 0 {
 		return 0
 	}
-	tf := float64(freq)
 	if b.mode == bm25Bleve {
-		tf = math.Sqrt(tf)
+		return b.bleveScore(math.Sqrt(float64(freq)), docLen)
 	}
-	denominator := tf + b.k1*((1-b.b)+b.b*docLen/b.avgDocLen)
+	return b.standardScore(float64(freq), docLen)
+}
+
+func (b *BM25Scorer) denominator(tf, docLen float64) float64 {
+	return tf + b.k1*((1-b.b)+b.b*docLen/b.avgDocLen)
+}
+
+func (b *BM25Scorer) standardScore(tf, docLen float64) float64 {
+	denominator := b.denominator(tf, docLen)
 	if denominator <= 0 {
 		return 0
 	}
+	return b.weight * tf * (b.k1 + 1) / denominator
+}
 
-	switch b.mode {
-	case bm25Bleve:
-		return b.idf.Value * tf * b.k1 / denominator * b.queryWeight
-	default:
-		return b.weight * tf * (b.k1 + 1) / denominator
+func (b *BM25Scorer) bleveScore(tf, docLen float64) float64 {
+	denominator := b.denominator(tf, docLen)
+	if denominator <= 0 {
+		return 0
+	}
+	return b.idf.Value * tf * b.k1 / denominator * b.queryWeight
+}
+
+// AddRawNormScores adds this term's contribution for each set bit. Keep
+// the scalar arithmetic and the order in which the caller adds the terms.
+func (b *BM25Scorer) AddRawNormScores(sums *[64]float64, mask uint64, freq *[64]int, norm *[64]uint64) {
+	if b.avgDocLen <= 0 {
+		// Adding positive zero also normalizes a negative-zero subtotal.
+		for ; mask != 0; mask &= mask - 1 {
+			sums[bits.TrailingZeros64(mask)] += 0
+		}
+		return
+	}
+	if b.mode == bm25Bleve {
+		for ; mask != 0; mask &= mask - 1 {
+			i := bits.TrailingZeros64(mask)
+			var contribution float64
+			if freq[i] > 0 {
+				contribution = b.bleveScore(math.Sqrt(float64(freq[i])), float64(norm[i]))
+			}
+			sums[i] += contribution
+		}
+		return
+	}
+	for ; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros64(mask)
+		var contribution float64
+		if freq[i] > 0 {
+			contribution = b.standardScore(float64(freq[i]), float64(norm[i]))
+		}
+		sums[i] += contribution
 	}
 }
 

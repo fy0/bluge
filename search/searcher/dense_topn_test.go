@@ -9,8 +9,29 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/fy0/bluge/search/similarity"
 	"github.com/fy0/bluge/segment"
 )
+
+type overriddenBM25 struct{ *similarity.BM25Scorer }
+
+func (overriddenBM25) ScoreRawNorm(freq int, norm uint64) float64 {
+	return float64(freq) + float64(norm)
+}
+
+func TestDenseScorePreservesOverride(t *testing.T) {
+	var w denseWindow
+	w.terms[0].scorer = overriddenBM25{}
+	w.terms[0].freq[63] = 5
+	w.terms[0].norm[63] = 7
+	w.leaf[0] = &w.terms[0]
+	w.masks[0], w.masks[1] = 1<<63, 1<<63
+	p := &wandPlan{groups: []wandGroup{{inputs: []int{0}, output: 1, minimum: 1, boost: 1.5}}}
+	w.score(p, 1<<63)
+	if got := w.scores[1][63]; got != 18 {
+		t.Fatalf("custom score %v, want 18", got)
+	}
+}
 
 func TestDenseGroupMasks(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))

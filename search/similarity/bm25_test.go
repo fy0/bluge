@@ -22,6 +22,38 @@ type testTermStats uint64
 
 func (s testTermStats) DocumentFrequency() uint64 { return uint64(s) }
 
+func TestBM25AddRawNormScores(t *testing.T) {
+	var freq [64]int
+	var norm [64]uint64
+	var initial [64]float64
+	for i := range freq {
+		freq[i] = i%13 - 1
+		norm[i] = uint64(i * i * 19)
+		initial[i] = float64(i) / 13
+	}
+	norm[63] = math.MaxUint32
+	initial[0], initial[63] = math.Copysign(0, -1), math.Copysign(0, -1)
+	for _, sim := range []*BM25Similarity{NewBM25Similarity(), NewBleveBM25Similarity(), NewBM25SimilarityBK1(1.5, 7)} {
+		for _, totalTF := range []uint64{0, 101, 8003} {
+			stats := &testCollectionStats{totalDocs: 101, fieldDocs: 50, totalTF: totalTF}
+			s := sim.Scorer(1.73, stats, testTermStats(17)).(*BM25Scorer)
+			s.SetQueryNorm(0.83)
+			for _, mask := range []uint64{0, 1 << 63, 0x93a79cf8706514ef, math.MaxUint64} {
+				got, want := initial, initial
+				s.AddRawNormScores(&got, mask, &freq, &norm)
+				for i := range freq {
+					if mask&(1<<i) != 0 {
+						want[i] += s.ScoreRawNorm(freq[i], norm[i])
+					}
+					if math.Float64bits(got[i]) != math.Float64bits(want[i]) {
+						t.Fatalf("mode %d total %d mask %x row %d: got %v want %v", sim.mode, totalTF, mask, i, got[i], want[i])
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestBM25SimilarityIdfMatchesBM25Formula(t *testing.T) {
 	sim := NewBM25Similarity()
 

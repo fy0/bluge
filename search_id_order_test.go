@@ -68,6 +68,50 @@ func TestIDOrderAgainstPerHitTraversal(t *testing.T) {
 	}
 }
 
+func TestDenseCutoffCountsAndLaterWinners(t *testing.T) {
+	const n = 2048
+	cfg := DefaultConfig(t.TempDir())
+	w, err := OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	b := NewBatch()
+	for i := range n {
+		d := NewDocument(fmt.Sprintf("row-%04d", i)).AddField(NewKeywordField("tag", "all"))
+		// Let all rows tie through the initial WAND sample so its
+		// essential-clause optimization cannot skip lower scores yet.
+		if i < n/2 || i%2 == 1 {
+			d.AddField(NewKeywordField("kind", "odd"))
+		}
+		if i == n-2 {
+			d.AddField(NewKeywordField("last", "best"))
+		}
+		b.Insert(d)
+	}
+	if err := w.Batch(b); err != nil {
+		t.Fatal(err)
+	}
+	r, err := w.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	q := NewBooleanQuery().AddShould(NewTermQuery("all").SetField("tag"),
+		NewTermQuery("odd").SetField("kind"), NewTermQuery("best").SetField("last")).SetMinShould(1)
+	req := NewTopNSearch(10, q).SortBy([]string{"-_score", "-_id"}).WithStandardAggregations()
+	got, stats, c := collectRankedHits(t, r, cfg, req)
+	// Low-scoring rows interrupt a stream of improving ID ties. A better
+	// score near the end must still beat them, and every score counts.
+	req.AddAggregation("all", aggregations.NewTermsAggregation(search.Field("tag"), 1))
+	want, ref, _ := collectRankedHits(t, r, cfg, req)
+	if stats.Count() != n || c.ScoredCandidates() != n || !reflect.DeepEqual(got, want) ||
+		stats.Metric("max_score") != ref.Metric("max_score") || len(got) != 10 ||
+		string(got[0].keys[1]) != "row-2046" || string(got[1].keys[1]) != "row-2047" {
+		t.Fatalf("count %d, scored %d, hits %v", stats.Count(), c.ScoredCandidates(), got)
+	}
+}
+
 func checkIDRuns(t *testing.T, r *Reader, cfg Config) {
 	t.Helper()
 	all := NewTermQuery("same").SetField("tag")

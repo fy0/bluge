@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"sync"
 
+	"github.com/fy0/bluge/search/similarity"
 	"github.com/fy0/bluge/segment"
 )
 
@@ -148,6 +149,12 @@ func (w *denseWindow) score(p *wandPlan, matches uint64) {
 		for _, slot := range g.inputs {
 			mask := active & w.masks[slot]
 			if t := w.leaf[slot]; t != nil {
+				// Only the exact built-in type can bypass ScoreRawNorm.
+				// A wrapper may override it while embedding the same scorer.
+				if bm, ok := t.scorer.(*similarity.BM25Scorer); ok {
+					bm.AddRawNormScores(sums, mask, &t.freq, &t.norm)
+					continue
+				}
 				for ; mask != 0; mask &= mask - 1 {
 					bit := bits.TrailingZeros64(mask)
 					sums[bit] += t.scorer.ScoreRawNorm(t.freq[bit], t.norm[bit])
@@ -199,9 +206,20 @@ func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool,
 		}
 		state.result.MatchCount += uint64(bits.OnesCount64(matches))
 		w.score(p, matches)
+		// The threshold can only increase within the window. Keep equal
+		// scores for ID comparison and count every score already computed.
+		floor := math.Inf(-1)
+		if len(state.matches) == state.size {
+			floor = state.matches[0].Score
+		}
 		for ; matches != 0; matches &= matches - 1 {
 			bit := bits.TrailingZeros64(matches)
-			if err := state.collect(p.cursors[0].term.indexReader, base+uint64(bit), w.scores[root][bit]); err != nil {
+			score := w.scores[root][bit]
+			if score < floor {
+				state.result.ScoredCandidates++
+				continue
+			}
+			if err := state.collect(p.cursors[0].term.indexReader, base+uint64(bit), score); err != nil {
 				return true, err
 			}
 		}
