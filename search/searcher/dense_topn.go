@@ -212,12 +212,7 @@ func (w *denseWindow) score(p *wandPlan, matches uint64) error {
 	return nil
 }
 
-func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool, error) {
-	w := densePool.Get().(*denseWindow)
-	defer w.release(len(p.cursors))
-	if !w.init(p) {
-		return false, nil
-	}
+func (w *denseWindow) prepareScoring(ctx context.Context, p *wandPlan) error {
 	for j, c := range p.cursors {
 		t := &w.terms[j]
 		if r, ok := t.reader.(interface {
@@ -226,7 +221,7 @@ func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool,
 			var err error
 			t.column, err = r.ScoringColumn(ctx, c.term.indexReader, c.term.queryTerm)
 			if err != nil {
-				return true, err
+				return err
 			}
 		}
 		if !t.column.Valid() {
@@ -234,6 +229,18 @@ func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool,
 				r.ScoringStream(&t.stream)
 			}
 		}
+	}
+	return nil
+}
+
+func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool, error) {
+	w := densePool.Get().(*denseWindow)
+	defer w.release(len(p.cursors))
+	if !w.init(p) {
+		return false, nil
+	}
+	if err := w.prepareScoring(ctx, p); err != nil {
+		return true, err
 	}
 	root := len(p.values) - 1
 	limits := p.limits()

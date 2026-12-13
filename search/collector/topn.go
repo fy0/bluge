@@ -185,7 +185,7 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hc.searchAfter == nil && perHit == nil && (hc.scoreSort || hc.sort.IsScoreThenID()) {
+	if hc.canUseRawTopN(perHit) {
 		it, err := hc.tryRawTopN(ctx, searchContext, searcher, bucket, summarize)
 		if err != nil || it != nil {
 			return it, err
@@ -243,6 +243,10 @@ func (hc *TopNCollector) Collect(ctx context.Context, aggs search.Aggregations,
 		err:     nil,
 	}
 	return rv, nil
+}
+
+func (hc *TopNCollector) canUseRawTopN(perHit *search.Bucket) bool {
+	return hc.searchAfter == nil && perHit == nil && (hc.scoreSort || hc.sort.IsScoreThenID())
 }
 
 func (hc *TopNCollector) tryRawTopN(ctx context.Context, searchContext *search.Context,

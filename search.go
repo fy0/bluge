@@ -82,10 +82,12 @@ func NewTopNSearch(n int, q Query) *TopNSearch {
 	}
 }
 
+const countAggregationName = "count"
+
 var standardAggs = search.Aggregations{
-	"count":     aggregations.CountMatches(),
-	"max_score": aggregations.MaxStartingAt(search.DocumentScore(), 0),
-	"duration":  aggregations.Duration(),
+	countAggregationName: aggregations.CountMatches(),
+	"max_score":          aggregations.MaxStartingAt(search.DocumentScore(), 0),
+	"duration":           aggregations.Duration(),
 }
 
 // WithStandardAggregations adds the standard aggregations in the search query
@@ -95,7 +97,7 @@ var standardAggs = search.Aggregations{
 //   - duration (time taken performing the search)
 func (s *TopNSearch) WithStandardAggregations() *TopNSearch {
 	for name, agg := range standardAggs {
-		if name == "count" && s.countLimit > 0 {
+		if name == countAggregationName && s.countLimit > 0 {
 			agg = aggregations.CountMatchesUpTo(s.countLimit)
 		}
 		s.AddAggregation(name, agg)
@@ -108,7 +110,7 @@ func (s *TopNSearch) WithStandardAggregations() *TopNSearch {
 // A zero limit restores exact counting. Ranking and pagination stay exact.
 func (s *TopNSearch) WithTotalHitsThreshold(limit uint64) *TopNSearch {
 	s.countLimit = limit
-	s.AddAggregation("count", aggregations.CountMatchesUpTo(limit))
+	s.AddAggregation(countAggregationName, aggregations.CountMatchesUpTo(limit))
 	return s
 }
 

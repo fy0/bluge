@@ -212,17 +212,9 @@ func (s *TermSearcher) rawTopNSerial(ctx context.Context, searchContext *search.
 	if opts.Size <= 0 {
 		return state.result, true, nil
 	}
-	// Short lists omit the impact table. They still support exact collection
-	// from raw postings, without allocating a match for every losing score.
 	if !blockReader.HasImpacts() {
-		first, err := s.reader.Next()
-		if err != nil || first == nil {
-			return state.result, true, err
-		}
-		if _, err := s.collectRawBlock(ctx, &state, first, 0, math.MaxUint64); err != nil {
-			return state.result, true, err
-		}
-		return state.finish(), true, nil
+		result, err := s.rawTopNShortList(ctx, &state)
+		return result, true, err
 	}
 	var posting segment.Posting
 	var target, visited uint64
@@ -262,6 +254,19 @@ func (s *TermSearcher) rawTopNSerial(ctx context.Context, searchContext *search.
 		target = posting.Number()
 	}
 	return state.finish(), true, nil
+}
+
+// Short lists omit the impact table. They still support exact collection
+// from raw postings, without allocating a match for every losing score.
+func (s *TermSearcher) rawTopNShortList(ctx context.Context, state *rawTopNState) (search.RawTopNResult, error) {
+	first, err := s.reader.Next()
+	if err != nil || first == nil {
+		return state.result, err
+	}
+	if _, err := s.collectRawBlock(ctx, state, first, 0, math.MaxUint64); err != nil {
+		return state.result, err
+	}
+	return state.finish(), nil
 }
 
 func (s *TermSearcher) collectRawBlock(ctx context.Context, state *rawTopNState,

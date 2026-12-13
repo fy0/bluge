@@ -23,15 +23,19 @@ func TestBatchFastPrefix(t *testing.T) {
 		ref := *r
 		scalar := PostingsIterator{freqNormReader: &chunkedIntDecoder{r: &ref}}
 		var dst [66]segment.RawPosting
-		n := decodeBatch(r, numbers[:], dst[1:65])
+		rows := dst[1 : len(dst)-1]
+		n := decodeBatch(r, numbers[:], rows)
+		if n < 0 || n > len(rows) {
+			t.Fatalf("invalid decoded row count %d", n)
+		}
 		if dst[0] != (segment.RawPosting{}) || dst[n+1] != (segment.RawPosting{}) {
 			t.Fatal("wrote outside the decoded prefix")
 		}
-		for j := 0; j < n; j++ {
+		for j, got := range rows[:n] {
 			f, norm, _, err := scalar.readFreqNormHasLocs()
 			want := segment.RawPosting{Number: uint64(numbers[j]), Frequency: int(f), Norm: norm}
-			if err != nil || f == 0 || dst[j+1] != want {
-				t.Fatalf("row %d got %+v, want %+v, err %v", j, dst[j+1], want, err)
+			if err != nil || f == 0 || got != want {
+				t.Fatalf("row %d got %+v, want %+v, err %v", j, got, want, err)
 			}
 		}
 		if r.C != ref.C {
