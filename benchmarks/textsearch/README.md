@@ -1,5 +1,11 @@
 # Resident text search comparison
 
+See [中文检索最佳实践](../../docs/chinese-search.md) for the
+[runnable example](zhsearch/main.go), grouped keyword matching and
+relevance checks on the original labeled notes. The
+[executable size report](../../docs/text-binary-size-20261213.md) compares
+the same entry points across releases using [binary_size.py](binary_size.py).
+
 The [posting and scoring report](../../docs/posting-windows-20261213.md)
 compares v3 batch decoding, BM25 bounds, optional posting columns and
 parallel search across new [mixed-frequency workloads](idbench/README.md).

@@ -19,6 +19,8 @@ go get github.com/fy0/bluge@master
 import "github.com/fy0/bluge"
 ```
 
+[中文检索最佳实践](docs/chinese-search.md) · [可运行示例](benchmarks/textsearch/zhsearch/main.go) · [发布体积与索引兼容性](docs/text-binary-size-20261213.md)
+
 ## About This Branch
 
 This branch is a performance- and correctness-focused fork of the official
@@ -30,7 +32,7 @@ the indexing and search hot paths.
 
 | Scenario | API or backend | Storage and lifecycle |
 |---|---|---|
-| Text search | `Writer` / `Reader` | Pure-Go BM25 indexing and search; no native library required. |
+| Text search | `Writer` / `Reader` | BM25 indexing and search with a portable Go decoder and optional amd64 AVX2 acceleration. No native library required. |
 | Vector search and independent embedding models | `Collection` | One shared BM25 corpus with named vector spaces, independent publication, and a choice of `usearch` (HNSW) or `flat` (exact search). |
 | Single-directory chunk search | `EmbeddedUSearchVectorBackend` | Text and vectors share segment snapshots; `WithFlatThreshold` enables exact search (`f32`/`sq8`) for small segments. |
 
@@ -63,6 +65,15 @@ warm-up process. Other engines retain their July 2026 baselines.
 | Peak Go `Sys` | 113.71 MiB | **101.14 MiB** | 108.46 MiB |
 | Final index size | **303.45 MiB average** | 475.40 MiB | 536.47 MiB |
 | Release `.exe` size | **4.60 MiB / 4,819,456 bytes** | **4.60 MiB / 4,819,456 bytes** | 10.67 MiB / 11,192,320 bytes |
+
+The [December executable size check](docs/text-binary-size-20261213.md)
+rebuilt the same runner at `v0.10.0` and `019ad28`. It grew from 4.56 to
+4.73 MiB (+175 KiB, 3.75%). The table above retains the October build.
+
+On 100,000 [synthetic Chinese notes](docs/chinese-search.md), serial
+OpenReader searches with exact totals and Top 10 took 0.948 ms by score
+and 0.954 ms by score then ID. Bleve v2.5.7 took 2.819 and 3.403 ms.
+These are medians of the 60 per-query medians.
 
 The resident result depends on how many postings Block-Max can skip.
 Replaying the October index scored 1,979 of 287,959 matches for `LOCATION`.
@@ -180,8 +191,8 @@ for all workloads, raw results, correctness checks, and reproduction commands.
 
 ### Branch Highlights
 
-* **zapx-bluge v3 segment format** - the default backend is a pure-Go,
-  text-focused adaptation of zapx.  It does not require FAISS or cgo.
+* **zapx-bluge v3 segment format** - the default backend is a text-focused
+  adaptation of zapx. It does not require FAISS or cgo.
 * **Exact Block-Max BM25 WAND** - high-cardinality terms persist 64-posting
   blocks with non-dominated frequency/raw-norm impacts.  Score-descending
   Top-N term and OR queries use exact block upper bounds and a raw collector;
@@ -282,9 +293,14 @@ disk space; applications should also limit log and backup retention.
 
 ### Index Compatibility
 
-The on-disk format is **zapx-bluge v3**.  It is intentionally incompatible with
-earlier zapx-bluge versions (v1/v2), the official ice-backed release, and the
-earlier experimental zap v17 format; those indexes must be rebuilt.  The vector
+The built-in text backend supports **zapx-bluge v3** only. The fixed-width posting layout
+is a [benchmark prototype](internal/zapxtext/posting_layout_test.go).
+Vector Collection versions are independent. A v3 index created with an
+older CJK unigram filter remains readable. Reindex affected documents from
+source to recover [missing single-character terms](docs/chinese-search.md#升级与索引兼容性).
+
+Rebuild indexes created with zapx-bluge v1/v2, the official ice-backed
+release, or the earlier experimental zap v17 format. The vector
 API and zapx vector section extension points remain available.  The default
 build does not require FAISS or cgo and returns `ErrVectorUnsupported` unless an
 application supplies a vector backend.
