@@ -1,0 +1,10 @@
+suite,layout,requests,raw_nonzero,dense,with_stream,streams
+mix,short,18,18,14,12,56
+mix,long,18,18,14,12,56
+mix,churn,18,18,12,10,54
+shuffle,short,18,18,12,10,54
+shuffle,long,18,18,14,12,56
+shuffle,churn,18,18,14,12,56
+articles,articles,18,16,8,8,40
+notes,notes,120,116,58,4,4
+scale,scale,120,116,116,10,10

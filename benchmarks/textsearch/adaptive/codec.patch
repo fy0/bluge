@@ -1,0 +1,544 @@
+diff --git a/internal/scoreblock/stream.go b/internal/scoreblock/stream.go
+index c9f3014..baaed3b 100644
+--- a/internal/scoreblock/stream.go
++++ b/internal/scoreblock/stream.go
+@@ -16 +16 @@ type Source interface {
+-	ReadScores(chunk int, reset bool, skip int, all uint64, freq *[64]int, norm *[64]uint64) error
++	ReadScores(chunk int, reset bool, skip int, all, keep uint64, freq *[64]int, norm *[64]uint64) error
+@@ -131 +131 @@ func (s *Stream) Read(base, keep uint64, freq *[64]int, norm *[64]uint64) error
+-		if err := part.source.ReadScores(int(chunk), s.last <= start, skip, s.all[base/64]&window, freq, norm); err != nil {
++		if err := part.source.ReadScores(int(chunk), s.last <= start, skip, s.all[base/64]&window, keep&window, freq, norm); err != nil {
+diff --git a/internal/zapxtext/build.go b/internal/zapxtext/build.go
+index 8f5ef2e..42f5f63 100644
+--- a/internal/zapxtext/build.go
++++ b/internal/zapxtext/build.go
+@@ -28 +28 @@ import (
+-const Version uint32 = 3
++const Version uint32 = 0xae01 // isolated experiment, not a release format
+diff --git a/internal/zapxtext/intDecoder.go b/internal/zapxtext/intDecoder.go
+index 9699898..ea4938d 100644
+--- a/internal/zapxtext/intDecoder.go
++++ b/internal/zapxtext/intDecoder.go
+@@ -28,0 +29,2 @@ type chunkedIntDecoder struct {
++	packed          packedScores
++	scoring         bool
+@@ -75,0 +78 @@ func (d *chunkedIntDecoder) loadChunk(chunk int) error {
++	d.packed.width = 0
+@@ -109 +112,4 @@ func (d *chunkedIntDecoder) loadChunk(chunk int) error {
+-		return fmt.Errorf("unknown integer chunk encoding %d", encoded[0])
++		if !d.scoring || !d.packed.open(encoded[0], encoded[1:]) {
++			return fmt.Errorf("invalid integer chunk encoding %d", encoded[0])
++		}
++		d.curChunkBytes = encoded[1:]
+diff --git a/internal/zapxtext/intcoder.go b/internal/zapxtext/intcoder.go
+index 3082f86..4d6a616 100644
+--- a/internal/zapxtext/intcoder.go
++++ b/internal/zapxtext/intcoder.go
+@@ -43,0 +44,2 @@ type chunkedIntCoder struct {
++	scoring    bool
++	packer     scorePacker
+@@ -131,0 +134,3 @@ func (c *chunkedIntCoder) Close() {
++		if c.scoring {
++			flag, encodingBytes = c.packer.choose(c.chunkBuf.Bytes(), flag, encodingBytes)
++		}
+diff --git a/internal/zapxtext/inverted_write.go b/internal/zapxtext/inverted_write.go
+index 26ea090..6ae69f5 100644
+--- a/internal/zapxtext/inverted_write.go
++++ b/internal/zapxtext/inverted_write.go
+@@ -19,0 +20,2 @@ func newPostingsEncoder(numDocs uint64) *postingsEncoder {
++	freq := newChunkedIntCoder(1024, numDocs-1)
++	freq.scoring = true
+@@ -21 +23 @@ func newPostingsEncoder(numDocs uint64) *postingsEncoder {
+-		freq: newChunkedIntCoder(1024, numDocs-1),
++		freq: freq,
+diff --git a/internal/zapxtext/packed_probe.go b/internal/zapxtext/packed_probe.go
+new file mode 100644
+index 0000000..cf77829
+--- /dev/null
++++ b/internal/zapxtext/packed_probe.go
+@@ -0,0 +1,254 @@
++// Copyright (c) 2026 The Bluge Authors.
++// Licensed under the Apache License, Version 2.0.
++
++// Experimental overlay. Keep document numbers, impacts, positions and
++// chunk directories identical in structure. Select solely by payload size.
++package zap
++
++import (
++	"encoding/binary"
++	"io"
++	"math/bits"
++
++	"github.com/fy0/bluge/segment"
++)
++
++const bitTight = false
++
++const (
++	constantScores byte = 2
++	bitScores      byte = 3
++	wordScores     byte = 4
++	mixedLocations      = 2
++)
++
++type scorePacker struct {
++	rows []uint32
++	buf  []byte
++}
++
++func (p *scorePacker) choose(raw []byte, old byte, fallback []byte) (byte, []byte) {
++	// Never retain scratch for very large unbalanced chunks.
++	if len(raw) < 16 || len(raw) > 128<<10 {
++		return old, fallback
++	}
++	p.rows = p.rows[:0]
++	var maxF, maxN uint32
++	loc := raw[0] & 1
++	same := true
++	for len(raw) != 0 {
++		f, k := binary.Uvarint(raw)
++		if k <= 0 || f < 2 || f > 65535 {
++			return old, fallback
++		}
++		raw = raw[k:]
++		n, k := binary.Uvarint(raw)
++		if k <= 0 || n > 65535 {
++			return old, fallback
++		}
++		raw = raw[k:]
++		if byte(f)&1 != loc {
++			loc = mixedLocations
++		}
++		row := uint32(f-2)<<16 | uint32(n)
++		p.rows = append(p.rows, row)
++		same = same && row == p.rows[0]
++		maxF = max(maxF, uint32(f-2))
++		maxN = max(maxN, uint32(n))
++	}
++	count := len(p.rows)
++	if same {
++		p.buf = binary.AppendUvarint(p.buf[:0], uint64(count))
++		p.buf = binary.AppendUvarint(p.buf, uint64(maxF)+2)
++		p.buf = binary.AppendUvarint(p.buf, uint64(maxN))
++		if len(p.buf) < len(fallback) {
++			return constantScores, p.buf
++		}
++		return old, fallback
++	}
++	shift := uint(1)
++	if loc == mixedLocations {
++		shift = 0
++	}
++	fb := bits.Len32(maxF >> shift)
++	width := fb + bits.Len32(maxN)
++	if width > 24 || fb > 15 {
++		return old, fallback
++	}
++	tag := loc*16 + byte(fb)
++	size := (width + 7) / 8
++	tight := (width*count+7)/8 + 5 + binary.MaxVarintLen32
++	if bitTight && width%8 != 0 && tight < min(len(fallback), size*count) {
++		// Three guard bytes allow an unaligned 32-bit load even for the last row.
++		p.buf = append(p.buf[:0], tag, byte(width))
++		p.buf = binary.AppendUvarint(p.buf, uint64(count))
++		var buf uint64
++		var n uint
++		for _, row := range p.rows {
++			v := (row&65535)<<fb | row>>(16+shift)
++			buf |= uint64(v) << n
++			n += uint(width)
++			for n >= 8 {
++				p.buf = append(p.buf, byte(buf))
++				n -= 8
++				buf >>= 8
++			}
++		}
++		if n > 0 {
++			p.buf = append(p.buf, byte(buf))
++		}
++		return bitScores, append(p.buf, 0, 0, 0)
++	}
++	if size*count > len(fallback) {
++		return old, fallback
++	}
++	p.buf = p.buf[:0]
++	for _, row := range p.rows {
++		v := (row&65535)<<fb | row>>(16+shift)
++		p.buf = append(p.buf, byte(v))
++		if size >= 2 {
++			p.buf = append(p.buf, byte(v>>8))
++		}
++		if size == 3 {
++			p.buf = append(p.buf, byte(v>>16))
++		}
++	}
++	return wordScores + byte(size-1)*48 + tag, p.buf
++}
++
++type packedScores struct {
++	data                     []byte
++	pos, count               int
++	width, fb, shift         uint
++	mask, wordMask, location uint32
++	constant                 uint32
++}
++
++func (p *packedScores) open(flag byte, data []byte) bool {
++	if len(data) == 0 {
++		return false
++	}
++	*p = packedScores{}
++	switch flag {
++	case constantScores:
++		count, k := binary.Uvarint(data)
++		if k <= 0 || count == 0 || count > 65536 {
++			return false
++		}
++		data = data[k:]
++		f, k := binary.Uvarint(data)
++		if k <= 0 || f < 2 || f > 65535 {
++			return false
++		}
++		data = data[k:]
++		norm, k := binary.Uvarint(data)
++		if k <= 0 || k != len(data) || norm > 65535 {
++			return false
++		}
++		p.width, p.fb, p.mask, p.count = 32, 16, 65535, int(count)
++		p.constant = uint32(norm)<<16 | uint32(f-2)
++		return true
++	case bitScores:
++		if len(data) < 6 || data[0] >= 48 || data[1] == 0 || data[1] > 24 || data[1]%8 == 0 {
++			return false
++		}
++		count, k := binary.Uvarint(data[2:])
++		if k <= 0 || count == 0 || count > 65536 {
++			return false
++		}
++		p.width, p.count = uint(data[1]), int(count)
++		p.data = data[k+2:]
++		if len(p.data) != (p.count*int(p.width)+7)/8+3 {
++			return false
++		}
++		p.wordMask = 1<<p.width - 1
++		flag = data[0]
++	default:
++		if flag < wordScores || flag >= wordScores+144 {
++			return false
++		}
++		flag -= wordScores
++		size := int(flag/48) + 1
++		if len(data)%size != 0 {
++			return false
++		}
++		p.width, p.count, p.data = uint(size*8), len(data)/size, data
++		flag %= 48
++	}
++	p.fb = uint(flag % 16)
++	if p.fb > p.width {
++		return false
++	}
++	p.mask = 1<<p.fb - 1
++	if flag/16 != mixedLocations {
++		p.shift, p.location = 1, uint32(flag/16)
++	}
++	return true
++}
++
++func (p *packedScores) at(j int) uint32 {
++	switch p.width {
++	case 8:
++		return uint32(p.data[j])
++	case 16:
++		return uint32(binary.LittleEndian.Uint16(p.data[2*j:]))
++	case 24:
++		return uint32(binary.LittleEndian.Uint16(p.data[3*j:])) | uint32(p.data[3*j+2])<<16
++	case 32:
++		return p.constant
++	default:
++		bit := uint(j) * p.width
++		return binary.LittleEndian.Uint32(p.data[bit/8:]) >> (bit % 8) & p.wordMask
++	}
++}
++
++func (p *packedScores) next() (uint64, uint64, bool, error) {
++	if p.pos >= p.count {
++		return 0, 0, false, io.ErrUnexpectedEOF
++	}
++	v := p.at(p.pos)
++	p.pos++
++	f := (v&p.mask)<<p.shift | p.location
++	return uint64(f>>1) + 1, uint64(v >> p.fb), f&1 != 0, nil
++}
++
++func (p *packedScores) skip(n uint64) bool {
++	if n > uint64(p.count-p.pos) {
++		return false
++	}
++	p.pos += int(n)
++	return true
++}
++
++func (p *packedScores) batch(numbers []uint32, dst []segment.RawPosting) int {
++	n := min(len(numbers), len(dst), p.count-p.pos)
++	nums, dst := numbers[:n], dst[:n]
++	pos := p.pos
++	p.pos += n
++	mask, shift, fb := p.mask, 1-p.shift, p.fb
++	switch p.width {
++	case 8:
++		data := p.data[pos : pos+n]
++		for i, num := range nums {
++			v := uint32(data[i])
++			dst[i] = segment.RawPosting{Number: uint64(num), Frequency: 1 + int((v&mask)>>shift), Norm: uint64(v >> fb)}
++		}
++	case 16:
++		data := p.data[2*pos : 2*(pos+n)]
++		for i, num := range nums {
++			v := uint32(binary.LittleEndian.Uint16(data[2*i:]))
++			dst[i] = segment.RawPosting{Number: uint64(num), Frequency: 1 + int((v&mask)>>shift), Norm: uint64(v >> fb)}
++		}
++	case 32:
++		f, norm := 1+int((p.constant&65535)>>1), uint64(p.constant>>16)
++		for i, num := range nums {
++			dst[i] = segment.RawPosting{Number: uint64(num), Frequency: f, Norm: norm}
++		}
++	default:
++		for i, num := range nums {
++			v := p.at(pos + i)
++			dst[i] = segment.RawPosting{Number: uint64(num), Frequency: 1 + int((v&mask)>>shift), Norm: uint64(v >> fb)}
++		}
++	}
++	return n
++}
+diff --git a/internal/zapxtext/packed_probe_test.go b/internal/zapxtext/packed_probe_test.go
+new file mode 100644
+index 0000000..8ce9041
+--- /dev/null
++++ b/internal/zapxtext/packed_probe_test.go
+@@ -0,0 +1,96 @@
++// Copyright (c) 2026 The Bluge Authors.
++// Licensed under the Apache License, Version 2.0.
++
++package zap
++
++import (
++	"bytes"
++	"encoding/binary"
++	"math/rand/v2"
++	"testing"
++
++	"github.com/fy0/bluge/segment"
++	"github.com/golang/snappy"
++)
++
++// Check against the original values, independent of either decoder.
++func TestPackedProbe(t *testing.T) {
++	rng := rand.New(rand.NewPCG(1307, 9020))
++	var w scorePacker
++	var p packedScores
++	for j := range 500 {
++		n := 1 + rng.IntN(1700)
++		maxF, maxN := 1<<rng.IntN(9), 1<<rng.IntN(17)
++		if j%10 == 0 {
++			maxF, maxN = 1, 1
++		}
++		var raw []byte
++		var input []segment.RawPosting
++		var loc []bool
++		for k := range n {
++			f, norm := rng.IntN(maxF)+1, rng.IntN(maxN)
++			hasLocs := j%3 == 1 || j%3 == 2 && k%5 == 1
++			if j%17 == 1 && k == n-1 {
++				norm = 1 << 20
++			}
++			raw = binary.AppendUvarint(raw, encodeFreqHasLocs(uint64(f), hasLocs))
++			raw = binary.AppendUvarint(raw, uint64(norm))
++			input = append(input, segment.RawPosting{Number: uint64(k), Frequency: f, Norm: uint64(norm)})
++			loc = append(loc, hasLocs)
++		}
++		old, data := intChunkRaw, raw
++		if b := snappy.Encode(nil, raw); len(b) < len(raw) {
++			old, data = intChunkSnappy, b
++		}
++		flag, encoded := w.choose(raw, old, data)
++		if len(encoded) > len(data) {
++			t.Fatal("expanded payload")
++		}
++		if flag <= intChunkSnappy {
++			if flag != old || !bytes.Equal(encoded, data) {
++				t.Fatal("lost fallback")
++			}
++			continue
++		}
++		if !p.open(flag, encoded) {
++			t.Fatal("rejected packed chunk")
++		}
++		for k, r := range input {
++			f, norm, has, err := p.next()
++			if err != nil || has != loc[k] || f != uint64(r.Frequency) || norm != r.Norm {
++				t.Fatalf("case %d row %d", j, k)
++			}
++		}
++		if _, _, _, err := p.next(); err == nil {
++			t.Fatal("missing EOF")
++		}
++		for k := 0; k < n; {
++			if k == 0 {
++				p.pos = 0
++			}
++			var numbers [64]uint32
++			var got [64]segment.RawPosting
++			for m := range numbers {
++				numbers[m] = uint32(k + m)
++			}
++			read := p.batch(numbers[:], got[:])
++			if read != min(64, n-k) {
++				t.Fatal("wrong batch length")
++			}
++			for m, row := range got[:read] {
++				if row != input[k+m] {
++					t.Fatalf("case %d batch row %d", j, k+m)
++				}
++			}
++			k += read
++		}
++		if p.open(flag, encoded[:len(encoded)-1]) && p.skip(uint64(n)) {
++			t.Fatal("truncation allowed original row count")
++		}
++	}
++	for _, raw := range [][]byte{{0}, {2, 128}, bytes.Repeat([]byte{0}, 128), bytes.Repeat([]byte{255}, 32)} {
++		if flag, _ := w.choose(raw, 0, raw); flag != 0 {
++			t.Fatal("invalid varints were packed")
++		}
++	}
++}
+diff --git a/internal/zapxtext/packed_select.go b/internal/zapxtext/packed_select.go
+new file mode 100644
+index 0000000..35a2c81
+--- /dev/null
++++ b/internal/zapxtext/packed_select.go
+@@ -0,0 +1,35 @@
++package zap
++
++import (
++	"io"
++	"math/bits"
++)
++
++func (p *packedScores) selectScores(skip int, all, keep uint64, freq *[64]int, norm *[64]uint64) error {
++	pos := p.pos + skip
++	end := pos + bits.OnesCount64(all)
++	if end > p.count {
++		return io.ErrUnexpectedEOF
++	}
++	p.pos = end
++	mask, shift, fb := p.mask, 1-p.shift, p.fb
++	if p.width == 16 {
++		data := p.data[pos*2 : end*2]
++		for keep != 0 {
++			bit := bits.TrailingZeros64(keep)
++			j := bits.OnesCount64(all&((uint64(1)<<bit)-1)) * 2
++			v := uint32(data[j]) | uint32(data[j+1])<<8
++			freq[bit], norm[bit] = 1+int(v&mask>>shift), uint64(v>>fb)
++			keep &= keep - 1
++		}
++	} else {
++		for keep != 0 {
++			bit := bits.TrailingZeros64(keep)
++			j := bits.OnesCount64(all & ((uint64(1) << bit) - 1))
++			v := p.at(pos + j)
++			freq[bit], norm[bit] = 1+int(v&mask>>shift), uint64(v>>fb)
++			keep &= keep - 1
++		}
++	}
++	return nil
++}
+diff --git a/internal/zapxtext/posting.go b/internal/zapxtext/posting.go
+index 8fe2204..b2ab985 100644
+--- a/internal/zapxtext/posting.go
++++ b/internal/zapxtext/posting.go
+@@ -428,0 +429 @@ func (i *PostingsIterator) loadChunk(chunk int) error {
++		i.freqNormReader.scoring = true
+@@ -452,0 +454,3 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
++	if p := &i.freqNormReader.packed; p.width != 0 {
++		return p.next()
++	}
+@@ -784,4 +788,10 @@ func (i *PostingsIterator) nextBytes() (
+-	endFreqNorm := i.freqNormReader.remainingLen()
+-	bytesFreqNorm, err = i.freqNormReader.readBytes(startFreqNorm, endFreqNorm)
+-	if err != nil {
+-		return 0, 0, 0, nil, nil, err
++	if i.freqNormReader.packed.width != 0 {
++		i.buf = binary.AppendUvarint(i.buf[:0], encodeFreqHasLocs(freq, hasLocs))
++		i.buf = binary.AppendUvarint(i.buf, normBits)
++		bytesFreqNorm = i.buf
++	} else {
++		endFreqNorm := i.freqNormReader.remainingLen()
++		bytesFreqNorm, err = i.freqNormReader.readBytes(startFreqNorm, endFreqNorm)
++		if err != nil {
++			return 0, 0, 0, nil, nil, err
++		}
+@@ -856,0 +867,6 @@ func (i *PostingsIterator) nextDocNumAtOrAfterClean(
++	if !i.includeLocs && i.freqNormReader.packed.width != 0 {
++		if !i.freqNormReader.packed.skip(beforeTarget) {
++			return 0, false, fmt.Errorf("invalid packed offset")
++		}
++		return uint64(n), true, nil
++	}
+@@ -884,0 +901,13 @@ func (i *PostingsIterator) nextDocNumAtOrAfterCleanSparse(
++	if !i.includeLocs && sameChunkNexts > 0 {
++		if i.currChunk != nChunk || i.freqNormReader.isNil() {
++			if err := i.loadChunk(int(nChunk)); err != nil {
++				return 0, false, err
++			}
++		}
++		if i.freqNormReader.packed.width != 0 {
++			if !i.freqNormReader.packed.skip(uint64(sameChunkNexts)) {
++				return 0, false, fmt.Errorf("invalid packed seek")
++			}
++			return uint64(n), true, nil
++		}
++	}
+diff --git a/internal/zapxtext/posting_batch.go b/internal/zapxtext/posting_batch.go
+index b199658..00680d3 100644
+--- a/internal/zapxtext/posting_batch.go
++++ b/internal/zapxtext/posting_batch.go
+@@ -134 +134,6 @@ func (b *batchPostingCursor) read(i *PostingsIterator, dst []segment.RawPosting)
+-					k := decodeBatch(i.freqNormReader.r, b.numbers[j:stop], dst[written:])
++					var k int
++					if p := &i.freqNormReader.packed; p.width != 0 {
++						k = p.batch(b.numbers[j:stop], dst[written:])
++					} else {
++						k = decodeBatch(i.freqNormReader.r, b.numbers[j:stop], dst[written:])
++					}
+diff --git a/internal/zapxtext/posting_batch_bench_test.go b/internal/zapxtext/posting_batch_bench_test.go
+index bfba189..f5399ef 100644
+--- a/internal/zapxtext/posting_batch_bench_test.go
++++ b/internal/zapxtext/posting_batch_bench_test.go
+@@ -53,0 +54 @@ func batchTestList(t testing.TB, profile string) *PostingsList {
++	coder.scoring = true
+diff --git a/internal/zapxtext/posting_batch_test.go b/internal/zapxtext/posting_batch_test.go
+index 4df7ff7..3427c57 100644
+--- a/internal/zapxtext/posting_batch_test.go
++++ b/internal/zapxtext/posting_batch_test.go
+@@ -122,0 +123 @@ func TestBatchDecodeError(t *testing.T) {
++	it.freqNormReader.packed.width = 0 // inject malformed varints into the fallback decoder
+diff --git a/internal/zapxtext/posting_stream.go b/internal/zapxtext/posting_stream.go
+index 80498a6..7537514 100644
+--- a/internal/zapxtext/posting_stream.go
++++ b/internal/zapxtext/posting_stream.go
+@@ -33 +33 @@ func (i *PostingsIterator) AppendScoringSegment(s *scoreblock.Stream, from, to u
+-func (i *PostingsIterator) ReadScores(chunk int, reset bool, skip int, all uint64, freq *[64]int, norm *[64]uint64) error {
++func (i *PostingsIterator) ReadScores(chunk int, reset bool, skip int, all, keep uint64, freq *[64]int, norm *[64]uint64) error {
+@@ -38,0 +39,3 @@ func (i *PostingsIterator) ReadScores(chunk int, reset bool, skip int, all uint6
++	if p := &i.freqNormReader.packed; p.width != 0 {
++		return p.selectScores(skip, all, keep, freq, norm)
++	}
+diff --git a/internal/zapxtext/posting_stream_test.go b/internal/zapxtext/posting_stream_test.go
+index c9435de..2955b71 100644
+--- a/internal/zapxtext/posting_stream_test.go
++++ b/internal/zapxtext/posting_stream_test.go
+@@ -93 +93 @@ func TestScoringStreamVarints(t *testing.T) {
+-					err := it.ReadScores(0, false, 0, 255, &freq, &norm)
++					err := it.ReadScores(0, false, 0, 255, 255, &freq, &norm)

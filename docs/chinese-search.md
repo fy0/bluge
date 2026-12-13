@@ -1,5 +1,7 @@
 # 中文检索最佳实践
 
+字段选择、英文词干、技术标识符、位置和并发配置见[中英文检索最佳实践](search-best-practices.md)和 [English guide](search-best-practices.en.md)。新一轮 [10 万与百万篇中文实测](adaptive-postings-20261213.md)比较同一引擎的读取和编码策略。
+
 面向支持中文、英文和混合关键词的笔记搜索。以 `github.com/fy0/bluge` 的 `019ad28` 为准。**建议先用单双字索引、双字为主的查询、按关键词分组匹配、分数降序加唯一 ID 升序。** 先保留精确计数和默认串行，按实际查询分布决定是否启用缓存和并行。
 
 在仓库根目录运行[最小示例](../benchmarks/textsearch/zhsearch/main.go)。它在内存中写入两篇笔记，直接分析原文，复用同一个 `Writer.Reader()` 查询三次。只需 Go 1.24.6 和项目依赖。
@@ -51,7 +53,7 @@ doc := bluge.NewDocument(id).
 | TypeScript 语法剥离 | 同一个字段含 `typescript`，并命中“语法、法剥、剥离”中的至少两个 | 英文和中文各有自己的匹配要求 |
 | 离 | 直接匹配单字“离” | 依赖索引中有该单字 |
 
-精确标识符可单独写入 `NewKeywordField`，在查询端使用相同的归一化规则，再用 TermQuery 匹配。需要连续短语时，在写入端给文本字段加 `SearchTermPositions()`，查询端用 `NewMatchPhraseQuery(text).SetField("body").SetAnalyzer(cjk.Analyzer())` 检查顺序和位置。即使所有双字都命中，Boolean AND 也无法保证它们在原文中连续出现。
+精确标识符可单独写入 `NewKeywordField`，在查询端使用相同的归一化规则，再用 TermQuery 匹配。需要连续短语时，可以给独立的短语字段加 `SearchTermPositions()`，在两端使用相同的 `cjk.Analyzer()`，查询用 `NewMatchPhraseQuery(text).SetField("phrase").SetAnalyzer(cjk.Analyzer())` 检查顺序和位置。混合文本中，单双字索引会为连续汉字的最后一个单字多占一个位置，下一词的位置可能与双字查询不一致。即使所有双字都命中，Boolean AND 也无法保证它们在原文中连续出现。
 
 ## 排序、分页和计数
 

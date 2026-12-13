@@ -19,7 +19,7 @@ go get github.com/fy0/bluge@master
 import "github.com/fy0/bluge"
 ```
 
-[中文检索最佳实践](docs/chinese-search.md) · [可运行示例](benchmarks/textsearch/zhsearch/main.go) · [发布体积与索引兼容性](docs/text-binary-size-20261213.md)
+[Search best practices](docs/search-best-practices.en.md) · [中英文检索最佳实践](docs/search-best-practices.md) · [中文示例与标注集](docs/chinese-search.md) · [发布体积与索引兼容性](docs/text-binary-size-20261213.md)
 
 ## About This Branch
 
@@ -293,8 +293,10 @@ disk space; applications should also limit log and backup retention.
 
 ### Index Compatibility
 
-The built-in text backend supports **zapx-bluge v3** only. The fixed-width posting layout
-is a [benchmark prototype](internal/zapxtext/posting_layout_test.go).
+The built-in text backend supports **zapx-bluge v3** only. Dense Boolean
+searches can use the existing document bitmaps to defer frequency and length
+decoding. This works with existing v3 indexes. The [fixed-window prototype](internal/zapxtext/posting_layout_test.go)
+and [adaptive encoding experiments](docs/adaptive-postings-20261213.md) are benchmark-only.
 Vector Collection versions are independent. A v3 index created with an
 older CJK unigram filter remains readable. Reindex affected documents from
 source to recover [missing single-character terms](docs/chinese-search.md#升级与索引兼容性).

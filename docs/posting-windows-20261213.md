@@ -1,5 +1,7 @@
 # 倒排解码、BM25 候选筛选与快照缓存
 
+后续[自适应倒排实验](adaptive-postings-20261213.md)保留 Roaring 文档编号，比较 v3 兼容读取、按字节和按位编码，补充整库字节数及中英文端到端实测。
+
 应用接入见[中文检索最佳实践](chinese-search.md)。发布程序的大小和定宽原型的适用范围见[文本搜索程序体积与索引格式](text-binary-size-20261213.md)。
 
 2026-12-13，Windows amd64，Intel Core i5-13600KF，Go 1.24.6，`GOMAXPROCS=8`，`GOMEMLIMIT=2GiB`。本轮基线 `1a3b608` 已有 Raw Top-N、分段并行和同分 ID 优化。[前一轮报告](id-order-20261212.md)有更早版本的对照。

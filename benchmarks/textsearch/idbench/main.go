@@ -38,11 +38,22 @@ func main() {
 	cache := flag.Uint64("cache-bytes", 0, "posting cache budget in bytes for the measured reader")
 	dense := flag.Bool("dense", false, "measure the dense Boolean query suite on the same indexes")
 	mix := flag.Bool("mix", false, "build or measure the independent mixed-frequency indexes")
+	text := flag.String("text", "", "build or measure notes, scale or articles, or measure articles as lexical")
 	shuffle := flag.Bool("shuffle", false, "build a second mix corpus with new seeds and shuffled deletion targets")
 	flag.Parse()
 	names := []string{"ordered", "permuted", "prefix"}
 	if *mix {
 		names = []string{"short", "long", "churn"}
+	}
+	if *text != "" {
+		if (textLayouts[*text] == nil && (*text != lexicalLayout || *buildAll)) || *dense || *mix || *layout != "" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		names = []string{*text}
+		if !*buildAll {
+			*layout = *text
+		}
 	}
 	if *root == "" || *n < 1000 || min(*rounds, *parallel, *workers) < 1 || *dense && *mix ||
 		*shuffle && (!*buildAll || !*mix) || *buildAll && *layout != "" || !*buildAll && !slices.Contains(names, *layout) {
@@ -56,7 +67,11 @@ func main() {
 		}
 		return
 	}
-	benchmark(filepath.Join(*root, *layout), *layout, *rounds, *workers, *parallel, *dense, *cache)
+	dir := *layout
+	if dir == lexicalLayout {
+		dir = articlesLayout
+	}
+	benchmark(filepath.Join(*root, dir), *layout, *rounds, *workers, *parallel, *dense, *cache)
 }
 
 func fingerprint(path string) string {
@@ -110,6 +125,7 @@ type report struct {
 	First    int64    `json:"first_tie_asc_ns,omitempty"`
 	Dense    int64    `json:"first_dense_ns,omitempty"`
 	Mix      int64    `json:"first_mix_ns,omitempty"`
+	Text     int64    `json:"first_text_ns,omitempty"`
 	Budget   uint64   `json:"cache_budget_bytes,omitempty"`
 	Used     *uint64  `json:"cache_used_bytes,omitempty"`
 	Elapsed  int64    `json:"elapsed_ns"`
@@ -145,6 +161,8 @@ func benchmark(path, layout string, rounds, workers, parallel int, dense bool, c
 		suite, firstNS = denseCases, &info.Dense
 	} else if mixLayouts[layout] != nil {
 		suite, firstNS = mixCases, &info.Mix
+	} else if textLayouts[layout] != nil || layout == lexicalLayout {
+		suite, firstNS = func() []workload { return textCases(layout) }, &info.Text
 	}
 	qs := suite()
 	want := make([]page, len(qs))

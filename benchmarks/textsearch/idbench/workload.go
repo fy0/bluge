@@ -26,6 +26,10 @@ func build(path, layout string, n int, shuffle bool) {
 	w, err := bluge.OpenWriter(bluge.DefaultConfig(path).WithMergePlanOptions(opts))
 	check(err)
 	defer func() { check(w.Close()) }()
+	if textLayouts[layout] != nil {
+		buildText(w, layout, n)
+		return
+	}
 	if mixLayouts[layout] != nil {
 		buildMix(w, layout, n, shuffle)
 		return

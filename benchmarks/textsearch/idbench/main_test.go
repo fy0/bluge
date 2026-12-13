@@ -12,7 +12,7 @@ import (
 
 func TestIDBench(t *testing.T) {
 	const n = 2208
-	for _, name := range []string{"ordered", "permuted", "prefix", "short", "long", "churn", "shuffled"} {
+	for _, name := range []string{"ordered", "permuted", "prefix", "short", "long", "churn", "shuffled", "notes", "articles"} {
 		t.Run(name, func(t *testing.T) {
 			layout := name
 			if name == "shuffled" {
@@ -32,6 +32,8 @@ func TestIDBench(t *testing.T) {
 			weights, qs := layouts[layout], append(cases(), denseCases()...)
 			if mixLayouts[layout] != nil {
 				weights, qs = mixLayouts[layout], mixCases()
+			} else if textLayouts[layout] != nil {
+				weights, qs = textLayouts[layout], textCases(layout)
 			}
 			var sizes []int64
 			var pct, start int
