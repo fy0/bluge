@@ -31,6 +31,7 @@ type denseTerm struct {
 	freq     [64]int
 	norm     [64]uint64
 	column   scoreblock.View
+	stream   scoreblock.Stream
 	base     uint64
 }
 
@@ -48,6 +49,7 @@ func (w *denseWindow) release(n int) {
 		w.terms[i].reader = nil
 		w.terms[i].scorer = nil
 		w.terms[i].column = scoreblock.View{}
+		w.terms[i].stream.Release()
 	}
 	clear(w.masks[:])
 	clear(w.leaf[:])
@@ -81,7 +83,7 @@ func (w *denseWindow) init(p *wandPlan) bool {
 }
 
 func (t *denseTerm) fill(base uint64) (mask, next uint64, err error) {
-	if t.column.Valid() {
+	if t.column.Valid() || t.stream.Valid() {
 		// The first scalar posting belongs to the unconsumed suffix.
 		// Never replay earlier hits from this same aligned block.
 		first := t.batch[0].Number
@@ -89,7 +91,11 @@ func (t *denseTerm) fill(base uint64) (mask, next uint64, err error) {
 			return 0, first, nil
 		}
 		t.base = base
-		mask, next = t.column.Mask(base)
+		if t.stream.Valid() {
+			mask, next = t.stream.Mask(base)
+		} else {
+			mask, next = t.column.Mask(base)
+		}
 		if first > base {
 			mask &= math.MaxUint64 << (first - base)
 		}
@@ -155,7 +161,7 @@ func (w *denseWindow) groupMask(g *wandGroup) uint64 {
 
 // Defer scoring until all group thresholds are known. Sum in the same
 // child order as the ordinary scorer, including nested boosts.
-func (w *denseWindow) score(p *wandPlan, matches uint64) {
+func (w *denseWindow) score(p *wandPlan, matches uint64) error {
 	for j := range p.groups {
 		g := &p.groups[j]
 		active := matches & w.masks[g.output]
@@ -167,6 +173,11 @@ func (w *denseWindow) score(p *wandPlan, matches uint64) {
 		for _, slot := range g.inputs {
 			mask := active & w.masks[slot]
 			if t := w.leaf[slot]; t != nil {
+				if t.stream.Valid() && mask != 0 {
+					if err := t.stream.Read(t.base, mask, &t.freq, &t.norm); err != nil {
+						return err
+					}
+				}
 				if t.column.Valid() {
 					for ; mask != 0; mask &= mask - 1 {
 						bit := bits.TrailingZeros64(mask)
@@ -198,6 +209,7 @@ func (w *denseWindow) score(p *wandPlan, matches uint64) {
 			}
 		}
 	}
+	return nil
 }
 
 func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool, error) {
@@ -215,6 +227,11 @@ func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool,
 			t.column, err = r.ScoringColumn(ctx, c.term.indexReader, c.term.queryTerm)
 			if err != nil {
 				return true, err
+			}
+		}
+		if !t.column.Valid() {
+			if r, ok := t.reader.(interface{ ScoringStream(*scoreblock.Stream) }); ok {
+				r.ScoringStream(&t.stream)
 			}
 		}
 	}
@@ -254,7 +271,9 @@ func (p *wandPlan) collectDense(ctx context.Context, state *rawTopNState) (bool,
 				continue
 			}
 		}
-		w.score(p, matches)
+		if err := w.score(p, matches); err != nil {
+			return true, err
+		}
 		for ; matches != 0; matches &= matches - 1 {
 			bit := bits.TrailingZeros64(matches)
 			score := w.scores[root][bit]
