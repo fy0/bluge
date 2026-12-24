@@ -18,7 +18,7 @@ import (
 // performs:
 //
 //	BLUGE_USEARCH_LIBRARY_PATH=/path/vector_engine.dll \
-//	  go test -tags blugevectorstats -run '^$' -bench Embedded -benchtime 20x .
+//	  go test -tags vector_stats -run '^$' -bench Embedded -benchtime 20x .
 
 type embeddedBenchCase struct {
 	name        string

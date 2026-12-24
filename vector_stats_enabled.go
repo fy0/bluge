@@ -6,13 +6,13 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
-//go:build blugevectorstats
+//go:build vector_stats
 
 package bluge
 
 import "sync/atomic"
 
-// Enabled with -tags blugevectorstats. The counters exist so benchmarks and
+// Enabled with -tags vector_stats. The counters exist so benchmarks and
 // diagnostic tests can report how many stored _id reads a vector search
 // performs, which is the quantity the deferred-candidate-ID optimization
 // targets.

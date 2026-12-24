@@ -10,7 +10,7 @@ import (
 )
 
 func TestCollectionNativeMetadataTracksLiveVectors(t *testing.T) {
-	if os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+	if !usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
 		t.Skip("native library not configured")
 	}
 	c, specs, _ := gcCollection(t, "usearch")
@@ -72,7 +72,7 @@ func TestCollectionNativeMetadataTracksLiveVectors(t *testing.T) {
 }
 
 func TestCollectionNativeUpdateKeyIdentity(t *testing.T) {
-	if os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+	if !usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
 		t.Skip("native library not configured")
 	}
 	cfg := DefaultCollectionConfig(filepath.Join(t.TempDir(), "native updates"))

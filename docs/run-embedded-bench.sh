@@ -36,7 +36,7 @@ run_bench() {
   local file="$1" section="$2" pattern="$3" path="${4:-}" i=0
   echo "### ${section}" >>"$file"
   while [ "$i" -lt "$repeats" ]; do
-    go test -tags blugevectorstats -run '^$' -bench "$pattern" \
+    go test -tags vector_stats -run '^$' -bench "$pattern" \
       -benchtime 100x -count 1 . 2>&1 | grep -E "^Benchmark${path}" >>"$file"
     i=$((i + 1))
   done

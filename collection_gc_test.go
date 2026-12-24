@@ -105,7 +105,7 @@ func gcQuery(t *testing.T, r *CollectionReader, specs []VectorSpaceSpec) {
 func TestCollectionGenerationPins(t *testing.T) {
 	for _, storage := range []string{"flat", "usearch"} {
 		t.Run(storage, func(t *testing.T) {
-			if storage == "usearch" && os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+			if storage == "usearch" && (!usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "") {
 				t.Skip("native library not configured")
 			}
 			c, specs, revs := gcCollection(t, storage)
@@ -254,7 +254,7 @@ func TestCollectionLeaseProcess(t *testing.T) {
 
 func TestCollectionCrossProcessPins(t *testing.T) {
 	for _, storage := range []string{"flat", "usearch"} {
-		if storage == "usearch" && os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+		if storage == "usearch" && (!usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "") {
 			continue
 		}
 		for _, kill := range []bool{false, true} {
@@ -527,7 +527,7 @@ func TestCollectionConcurrentDiscoveryAndCleanup(t *testing.T) {
 func TestCollectionDeleteReinsertAndFilters(t *testing.T) {
 	for _, storage := range []string{"flat", "usearch"} {
 		t.Run(storage, func(t *testing.T) {
-			if storage == "usearch" && os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+			if storage == "usearch" && (!usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "") {
 				t.Skip("native library not configured")
 			}
 			c, specs, revs := gcCollection(t, storage)

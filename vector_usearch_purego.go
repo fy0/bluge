@@ -1,4 +1,4 @@
-//go:build (windows || linux || darwin) && (amd64 || arm64)
+//go:build (windows || linux || darwin) && (amd64 || arm64) && !no_usearch
 
 package bluge
 
@@ -14,9 +14,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const usearchLibraryPathEnv = "BLUGE_USEARCH_LIBRARY_PATH"
-
-const usearchABIVersion = 5
+const usearchNativeSupported = true
 
 // USearch keeps one search context per concurrent call.
 const usearchSearchThreads = 64

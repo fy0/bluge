@@ -609,10 +609,10 @@ func TestEmbeddedSearchReaderLifecycleAndConcurrency(t *testing.T) {
 // TestEmbeddedSearchDefersIdentifierReads documents the point of the
 // optimization: identifiers are resolved for the final results and the tie
 // group on the K boundary only, not for every candidate. Run with
-// -tags blugevectorstats to enable the counter.
+// -tags vector_stats to enable the counter.
 func TestEmbeddedSearchDefersIdentifierReads(t *testing.T) {
 	if !vectorStatsEnabled {
-		t.Skip("run with -tags blugevectorstats to measure stored identifier reads")
+		t.Skip("run with -tags vector_stats to measure stored identifier reads")
 	}
 	corpus := smallSearchCorpus(t, 800, 4, 0)
 	defer corpus.Close()

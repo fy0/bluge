@@ -22,6 +22,9 @@ const embeddedBenchField = "embedding"
 // embeddedTestLibrary returns the native library path or skips the test.
 func embeddedTestLibrary(tb testing.TB) string {
 	tb.Helper()
+	if !usearchNativeSupported {
+		tb.Skip("native USearch is unavailable in this build")
+	}
 	libraryPath := os.Getenv(usearchLibraryPathEnv)
 	if libraryPath == "" {
 		tb.Skip("set BLUGE_USEARCH_LIBRARY_PATH to run embedded USearch tests")

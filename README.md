@@ -311,8 +311,12 @@ Use `Collection` for vector search with independently published embeddings and
 one shared text index. Its named vector spaces support `usearch` for HNSW and
 `flat` for pure-Go exact search. HNSW loads a separately built native library
 through `purego` on amd64 and arm64 Windows, Linux, and macOS, with no cgo
-requirement. See the [USearch native adapter instructions](usearch-ffi/README.md)
-before deploying HNSW.
+requirement. Build with `-tags no_usearch` to compile out `purego` and the
+native USearch loader (for example, to produce fully static `CGO_ENABLED=0`
+Linux binaries for Alpine/musl or `scratch` containers while keeping full-text
+search and pure-Go `flat` vectors). See the
+[USearch native adapter instructions](usearch-ffi/README.md) before deploying
+HNSW.
 
 For a single index directory with `Writer` and `Reader`, use
 `EmbeddedUSearchVectorBackend`. It stores vectors and their local document

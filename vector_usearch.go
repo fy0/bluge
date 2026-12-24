@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	usearchTempPattern   = ".bluge-usearch-*"
-	usearchCompactAction = "compact"
+	usearchLibraryPathEnv = "BLUGE_USEARCH_LIBRARY_PATH"
+	usearchABIVersion     = 5
+	usearchTempPattern    = ".bluge-usearch-*"
+	usearchCompactAction  = "compact"
 )
 
 // VectorQuantization selects the storage encoding for vectors.

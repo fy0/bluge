@@ -227,6 +227,9 @@ func TestCollectionHybridSearchUsesSelectedSpace(t *testing.T) {
 }
 
 func TestCollectionUSearchStorage(t *testing.T) {
+	if !usearchNativeSupported {
+		t.Skip("native USearch is unavailable in this build")
+	}
 	library := os.Getenv("BLUGE_USEARCH_LIBRARY_PATH")
 	if library == "" {
 		t.Skip("set BLUGE_USEARCH_LIBRARY_PATH to run collection USearch test")

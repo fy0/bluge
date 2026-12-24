@@ -6,11 +6,11 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
-//go:build !blugevectorstats
+//go:build !vector_stats
 
 package bluge
 
-// Vector hot-path counters are compiled out unless the blugevectorstats build
+// Vector hot-path counters are compiled out unless the vector_stats build
 // tag is set. The no-op functions inline away, so normal builds pay nothing.
 
 const vectorStatsEnabled = false

@@ -21,6 +21,9 @@ func deltaCheck(t *testing.T, err error) {
 
 func deltaLibrary(t *testing.T) string {
 	t.Helper()
+	if !usearchNativeSupported {
+		t.Skip("native USearch is unavailable in this build")
+	}
 	library := os.Getenv("BLUGE_USEARCH_LIBRARY_PATH")
 	if library == "" {
 		t.Skip("set BLUGE_USEARCH_LIBRARY_PATH to run the native Collection cases")

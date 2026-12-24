@@ -8,7 +8,9 @@ embedded zapx vector section.
 The Go module does not invoke Cargo, a C++ compiler, or cgo during `go build`.
 Native libraries are built independently by GitHub Actions and loaded at
 runtime. All supported Go integrations use `purego` and remain compatible with
-`CGO_ENABLED=0`.
+`CGO_ENABLED=0`. To omit `purego` entirely (for example, to produce fully static
+`CGO_ENABLED=0` Linux ELF binaries for Alpine/musl or `scratch` images without
+glibc dynamic-linker dependencies), build with `-tags no_usearch`.
 
 ## Implementation boundary
 

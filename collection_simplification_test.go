@@ -244,7 +244,7 @@ func TestCollectionMinimalSpaceSpec(t *testing.T) {
 func TestCollectionFiltersAndViewOwnership(t *testing.T) {
 	for _, storage := range []string{"flat", "usearch"} {
 		t.Run(storage, func(t *testing.T) {
-			if storage == "usearch" && os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "" {
+			if storage == "usearch" && (!usearchNativeSupported || os.Getenv("BLUGE_USEARCH_LIBRARY_PATH") == "") {
 				t.Skip("native library not configured")
 			}
 			c, specs, _ := gcCollection(t, storage)

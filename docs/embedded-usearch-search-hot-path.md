@@ -334,7 +334,7 @@ Reading of these numbers:
 
 ### Stored identifier reads
 
-Measured with `-tags blugevectorstats` on the same corpora (no ties, so the
+Measured with `-tags vector_stats` (formerly `blugevectorstats`) on the same corpora (no ties, so the
 tie group does not add reads):
 
 | Case | Candidate slots (`segments*k`) | Stored id reads before | Stored id reads after |
