@@ -2,6 +2,11 @@ name: Vector Engine Native Libraries
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_native:
+        description: "Force rebuilding all 6 native libraries instead of reusing matching release assets"
+        type: boolean
+        default: true
   push:
     branches:
       - master
@@ -11,6 +16,7 @@ on:
     paths:
       - "usearch-ffi/**"
       - "vector*.go"
+      - "collection*.go"
       - "reader.go"
       - "writer*.go"
       - "document.go"
@@ -25,6 +31,7 @@ on:
     paths:
       - "usearch-ffi/**"
       - "vector*.go"
+      - "collection*.go"
       - "reader.go"
       - "writer*.go"
       - "document.go"
@@ -44,8 +51,100 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan native build or reuse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rebuild: ${{ steps.decide.outputs.rebuild }}
+      reuse_tag: ${{ steps.decide.outputs.reuse_tag }}
+      native_fingerprint: ${{ steps.decide.outputs.native_fingerprint }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether native libraries changed
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          native_fingerprint() {
+            local ref="$1"
+            git ls-tree -r --full-tree "$ref" -- \
+              usearch-ffi/Cargo.toml \
+              usearch-ffi/Cargo.lock \
+              usearch-ffi/rust-toolchain.toml \
+              usearch-ffi/src \
+              usearch-ffi/include | LC_ALL=C sort | sha256sum | awk '{print $1}'
+          }
+
+          current_fp="$(native_fingerprint "$GITHUB_SHA")"
+          echo "native_fingerprint=$current_fp" >> "$GITHUB_OUTPUT"
+
+          force_rebuild="false"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.rebuild_native }}" == "true" ]]; then
+            force_rebuild="true"
+          fi
+
+          # Always validate workflow changes end-to-end on branch/PR builds.
+          if [[ "${{ github.ref_type }}" != "tag" ]]; then
+            base=""
+            if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+              base="${{ github.event.pull_request.base.sha }}"
+            else
+              base="${{ github.event.before }}"
+            fi
+            if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              base="$(git rev-parse --verify "${GITHUB_SHA}^" 2>/dev/null || true)"
+            fi
+            if [[ -n "$base" ]]; then
+              if ! git diff --quiet "$base" "$GITHUB_SHA" -- .github/workflows/usearch-ffi.yml; then
+                echo "Workflow file changed on non-tag build; forcing full native rebuild."
+                force_rebuild="true"
+              fi
+            fi
+          fi
+
+          expected_assets="SHA256SUMS,vector-engine-abi5-darwin-amd64.zip,vector-engine-abi5-darwin-arm64.zip,vector-engine-abi5-linux-amd64.zip,vector-engine-abi5-linux-arm64.zip,vector-engine-abi5-windows-amd64.zip,vector-engine-abi5-windows-arm64.zip"
+          reuse_tag=""
+
+          if [[ "$force_rebuild" != "true" ]]; then
+            while IFS= read -r tag; do
+              [[ -z "$tag" ]] && continue
+              if [[ "${{ github.ref_type }}" == "tag" && "$tag" == "${{ github.ref_name }}" ]]; then
+                continue
+              fi
+              tag_fp="$(native_fingerprint "$tag")"
+              if [[ "$tag_fp" != "$current_fp" ]]; then
+                continue
+              fi
+              assets="$(gh release view "$tag" --json assets --jq '[.assets[].name] | sort | join(",")' 2>/dev/null || true)"
+              if [[ "$assets" == "$expected_assets" ]]; then
+                reuse_tag="$tag"
+                break
+              fi
+            done < <(git tag -l 'v*' --sort=-v:refname)
+          fi
+
+          if [[ -n "$reuse_tag" ]]; then
+            echo "Native sources unchanged (fingerprint $current_fp); reusing verified release assets from $reuse_tag."
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            echo "reuse_tag=$reuse_tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building all 6 native libraries (fingerprint $current_fp)."
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            echo "reuse_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
   native-library:
     name: ${{ matrix.goos }}/${{ matrix.goarch }} (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.rebuild == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -104,32 +203,33 @@ jobs:
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             compiler: GCC 13 + Rust 1.90.0 GNU target
             runtime: glibc + libstdc++ dynamic
-          - runner: macos-15-intel
+          - runner: ubuntu-24.04
             target: x86_64-apple-darwin
             goos: darwin
             goarch: amd64
             binary: libvector_engine.dylib
             artifact: darwin-amd64
             numkong: true
-            cc: clang
-            cxx: clang++
-            linker: clang
-            linker_env: CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER
-            xcode_developer_dir: /Applications/Xcode_16.4.app/Contents/Developer
-            compiler: Xcode 16.4 Apple Clang + Rust 1.90.0 Darwin target
+            cross: true
+            macosx_sdk_version: "15.5"
+            macosx_sdk_url: https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+            macosx_sdk_sha256: c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd
+            macosx_deployment_target: "12.0"
+            compiler: Zig cargo-zigbuild + MacOSX15.5.sdk + Rust 1.90.0 Darwin target
             runtime: macOS system libc++
-          - runner: macos-26
+          - runner: ubuntu-24.04
             target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64
             binary: libvector_engine.dylib
             artifact: darwin-arm64
             numkong: true
-            cc: clang
-            cxx: clang++
-            linker: clang
-            linker_env: CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER
-            compiler: Xcode Apple Clang + Rust 1.90.0 Darwin target
+            cross: true
+            macosx_sdk_version: "15.5"
+            macosx_sdk_url: https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+            macosx_sdk_sha256: c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd
+            macosx_deployment_target: "12.0"
+            compiler: Zig cargo-zigbuild + MacOSX15.5.sdk + Rust 1.90.0 Darwin target
             runtime: macOS system libc++
     steps:
       - name: Checkout
@@ -192,30 +292,44 @@ jobs:
           test "$(gcc-13 -dumpversion)" = "13"
           test "$(g++-13 -dumpversion)" = "13"
 
-      - name: Select Xcode
-        id: darwin-xcode
+      - name: Configure Darwin cross-compile toolchain on Linux
+        id: darwin-toolchain
         if: matrix.goos == 'darwin'
         shell: bash
         run: |
-          developer_directory="${{ matrix.xcode_developer_dir }}"
-          if [[ -n "$developer_directory" ]]; then
-            test -d "$developer_directory"
-            echo "DEVELOPER_DIR=$developer_directory" >> "$GITHUB_ENV"
-          else
-            developer_directory="$(xcode-select -p)"
-            test -d "$developer_directory"
+          set -euo pipefail
+          venv_dir="$RUNNER_TEMP/zigbuild-venv"
+          python3 -m venv "$venv_dir"
+          "$venv_dir/bin/pip" install --no-cache-dir --quiet cargo-zigbuild
+          zig_bin="$("$venv_dir/bin/python" -c 'import os, ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')"
+          test -x "$zig_bin"
+          ln -sf "$zig_bin" "$venv_dir/bin/zig"
+          test -x "$venv_dir/bin/cargo-zigbuild"
+          echo "$venv_dir/bin" >> "$GITHUB_PATH"
+
+          sdk_archive="$RUNNER_TEMP/MacOSX${{ matrix.macosx_sdk_version }}.sdk.tar.xz"
+          sdk_extract="$RUNNER_TEMP/macosx-sdk"
+          mkdir -p "$sdk_extract"
+          curl -fsSL "${{ matrix.macosx_sdk_url }}" -o "$sdk_archive"
+          echo "${{ matrix.macosx_sdk_sha256 }}  $sdk_archive" | sha256sum -c -
+          tar -xJf "$sdk_archive" -C "$sdk_extract"
+          sdk_root="$(find "$sdk_extract" -maxdepth 2 -type d -name 'MacOSX*.sdk' | head -n 1)"
+          test -d "$sdk_root"
+
+          echo "SDKROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macosx_deployment_target }}" >> "$GITHUB_ENV"
+
+          zig_version="$("$venv_dir/bin/zig" version)"
+          zigbuild_version="$("$venv_dir/bin/cargo-zigbuild" --version)"
+          echo "Zig: $zig_version | $zigbuild_version | SDKROOT: $sdk_root"
+          echo "compiler=Zig ${zig_version} (cargo-zigbuild) + MacOSX${{ matrix.macosx_sdk_version }}.sdk + Rust 1.90.0 Darwin target" >> "$GITHUB_OUTPUT"
+
+          if ! command -v llvm-objdump >/dev/null 2>&1 || ! command -v llvm-nm >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq llvm
           fi
-          plist="${developer_directory%/Contents/Developer}/Contents/Info.plist"
-          xcode_version=""
-          if [[ -f "$plist" ]]; then
-            xcode_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || true)"
-          fi
-          if [[ -n "$xcode_version" ]]; then
-            echo "compiler=Xcode ${xcode_version} Apple Clang + Rust 1.90.0 Darwin target" >> "$GITHUB_OUTPUT"
-          else
-            echo "compiler=${{ matrix.compiler }}" >> "$GITHUB_OUTPUT"
-          fi
-          DEVELOPER_DIR="$developer_directory" xcrun clang --version
+          llvm-objdump --version | head -n 1
+          llvm-nm --version | head -n 1
 
       - name: Verify Windows compiler target
         if: matrix.goos == 'windows'
@@ -320,8 +434,8 @@ jobs:
             throw "cargo build failed with exit code $cargoExitCode"
           }
 
-      - name: Build Unix library
-        if: matrix.goos != 'windows'
+      - name: Build Linux library
+        if: matrix.goos == 'linux'
         working-directory: usearch-ffi
         shell: bash
         env:
@@ -331,6 +445,31 @@ jobs:
           cargo_target="${{ matrix.target }}"
           export "${{ matrix.linker_env }}=${{ matrix.linker }}"
           cargo +1.90.0 build --locked --release --target "$cargo_target"
+
+      - name: Build Darwin library (cross-compile on Linux)
+        if: matrix.goos == 'darwin'
+        working-directory: usearch-ffi
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+          RUSTUP_TOOLCHAIN: "1.90.0"
+          RUSTFLAGS: "-C link-arg=-Wl,-install_name,@rpath/libvector_engine.dylib"
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
+            # macOS 12+ Intel Macs all support POPCNT; upstream Clang/Zig needs -mpopcnt
+            # explicitly when compiling NumKong's Haswell u1 popcnt intrinsics.
+            export CFLAGS_x86_64_apple_darwin="-mpopcnt"
+            export CXXFLAGS_x86_64_apple_darwin="-mpopcnt"
+          fi
+          log_file="$RUNNER_TEMP/darwin-build.log"
+          if ! cargo zigbuild --locked --release --target "${{ matrix.target }}" 2>&1 | tee "$log_file"; then
+            diag="$(grep -E "error:|fatal error:|warning:.*nk_|numkong|zig|SDK|ld64|dylib|cc:" "$log_file" | tail -n 60 | tr '\r' ' ' | sed ':a;N;$!ba;s/\n/%0A/g' | cut -c1-3500)"
+            echo "::error title=darwin cross-compile diagnostics::$diag"
+            tail_msg="$(tail -n 40 "$log_file" | tr '\r' ' ' | sed ':a;N;$!ba;s/\n/%0A/g' | cut -c1-3500)"
+            echo "::error title=darwin cross-compile failed::$tail_msg"
+            exit 1
+          fi
 
       - name: Probe Windows library
         if: matrix.goos == 'windows'
@@ -380,25 +519,21 @@ jobs:
             throw "MSVC artifact unexpectedly imports a GNU runtime DLL"
           }
 
-      - name: Probe Unix library
-        if: matrix.goos != 'windows'
-        id: unix-probe
+      - name: Probe Linux library
+        if: matrix.goos == 'linux'
+        id: linux-probe
         working-directory: usearch-ffi
         shell: bash
         run: |
+          set -euo pipefail
           library="$(pwd)/target/${{ matrix.target }}/release/${{ matrix.binary }}"
           test -f "$library"
           file "$library"
-          if [[ "${{ matrix.goos }}" == "linux" ]]; then
-            ldd "$library" | tee /tmp/vector-engine-dependencies.txt
-            if grep -q "not found" /tmp/vector-engine-dependencies.txt; then
-              exit 1
-            fi
-            nm -D --defined-only "$library" | grep "bluge_usearch_abi_version"
-          else
-            otool -L "$library"
-            nm -gU "$library" | grep "bluge_usearch_abi_version"
+          ldd "$library" | tee /tmp/vector-engine-dependencies.txt
+          if grep -q "not found" /tmp/vector-engine-dependencies.txt; then
+            exit 1
           fi
+          nm -D --defined-only "$library" | grep "bluge_usearch_abi_version"
           probe_json="$(python3 - "$library" <<'PY'
           import ctypes
           import json
@@ -427,13 +562,14 @@ jobs:
           echo "compiled=$compiled" >> "$GITHUB_OUTPUT"
           echo "available=$available" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test Unix integration with CGO disabled
-        if: matrix.goos != 'windows'
+      - name: Smoke test Linux integration with CGO disabled
+        if: matrix.goos == 'linux'
         shell: bash
         env:
           CGO_ENABLED: "0"
           GOARCH: ${{ matrix.goarch }}
         run: |
+          set -euo pipefail
           library="$(pwd)/usearch-ffi/target/${{ matrix.target }}/release/${{ matrix.binary }}"
           test -f "$library"
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
@@ -442,6 +578,96 @@ jobs:
             BLUGE_USEARCH_LIBRARY_PATH="$library" \
               go test -run 'Test(Embedded)?USearchVectorBackend$' -count=1 .
           fi
+
+      - name: Verify cross-compiled Darwin Mach-O library
+        if: matrix.goos == 'darwin'
+        id: darwin-probe
+        working-directory: usearch-ffi
+        shell: bash
+        run: |
+          set -euo pipefail
+          library="$(pwd)/target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          test -f "$library"
+          file_desc="$(file "$library")"
+          echo "$file_desc"
+          expected_arch="x86_64"
+          if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+            expected_arch="arm64"
+          fi
+          if ! grep -q "Mach-O 64-bit.*${expected_arch}" <<<"$file_desc"; then
+            echo "::error title=darwin arch mismatch::$file_desc"
+            exit 1
+          fi
+
+          echo "=== Mach-O dylib dependencies ==="
+          dylibs="$(llvm-objdump --macho --dylibs-used "$library" | tail -n +2)"
+          echo "$dylibs"
+          if grep -qE "(/home/|/tmp/|/opt/|/usr/local/|libstdc\+\+|libc\.so)" <<<"$dylibs"; then
+            escaped="$(printf '%s' "$dylibs" | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=darwin unexpected dylib dep::$escaped"
+            exit 1
+          fi
+          if ! grep -q "/usr/lib/libSystem\.B\.dylib" <<<"$dylibs"; then
+            escaped="$(printf '%s' "$dylibs" | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=darwin missing libSystem::$escaped"
+            exit 1
+          fi
+
+          echo "=== Exported ABI 5 symbols ==="
+          exports="$(llvm-nm --defined-only --extern-only "$library")"
+          for sym in \
+            bluge_usearch_abi_version \
+            bluge_usearch_index_create \
+            bluge_usearch_index_open \
+            bluge_usearch_index_view_buffer \
+            bluge_usearch_index_search \
+            bluge_usearch_index_search_filtered \
+            bluge_usearch_index_search_excluded \
+            bluge_usearch_hardware_acceleration_compiled \
+            bluge_usearch_hardware_acceleration_available; do
+            if ! grep -qE "[[:space:]]_${sym}([[:space:]]|$)" <<<"$exports"; then
+              echo "::error title=darwin missing ABI symbol::missing _${sym}"
+              exit 1
+            fi
+          done
+
+          all_syms="$(llvm-nm "$library")"
+          echo "=== Sample NumKong symbols ==="
+          nk_sample="$(grep -oE "nk_[a-zA-Z0-9_]+" <<<"$all_syms" | head -n 20 || true)"
+          echo "$nk_sample"
+          if [[ "${{ matrix.numkong }}" == "true" ]]; then
+            if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+              if ! grep -qE "nk_.*_(neon|sve)" <<<"$all_syms"; then
+                escaped="$(printf '%s' "$nk_sample" | sed ':a;N;$!ba;s/\n/%0A/g')"
+                echo "::error title=darwin missing arm64 SIMD::$escaped"
+                exit 1
+              fi
+              compiled="neon (cross-compiled)"
+            else
+              if ! grep -qE "nk_.*_(haswell|skylake|icelake|sapphire)" <<<"$all_syms"; then
+                escaped="$(printf '%s' "$nk_sample" | sed ':a;N;$!ba;s/\n/%0A/g')"
+                echo "::error title=darwin missing x86_64 SIMD::$escaped"
+                exit 1
+              fi
+              compiled="x86_64 SIMD (cross-compiled)"
+            fi
+          else
+            compiled="serial"
+          fi
+          echo "compiled=$compiled" >> "$GITHUB_OUTPUT"
+          echo "available=unprobed (cross-compiled on linux)" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-compile Darwin Go integration check
+        if: matrix.goos == 'darwin'
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: darwin
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          go build ./...
+          go test -c -o /dev/null .
 
       - name: Package Windows artifact
         if: matrix.goos == 'windows'
@@ -499,6 +725,7 @@ jobs:
         working-directory: usearch-ffi
         shell: bash
         run: |
+          set -euo pipefail
           library="target/${{ matrix.target }}/release/${{ matrix.binary }}"
           output_directory="artifact/${{ matrix.artifact }}"
           mkdir -p "$output_directory"
@@ -515,8 +742,14 @@ jobs:
             bluge_version="${GITHUB_REF_NAME#v}"
           fi
           compiler="${{ matrix.compiler }}"
-          if [[ "${{ matrix.goos }}" == "darwin" && -n "${{ steps.darwin-xcode.outputs.compiler }}" ]]; then
-            compiler="${{ steps.darwin-xcode.outputs.compiler }}"
+          hardware_compiled="${{ steps.linux-probe.outputs.compiled }}"
+          hardware_available="${{ steps.linux-probe.outputs.available }}"
+          if [[ "${{ matrix.goos }}" == "darwin" ]]; then
+            if [[ -n "${{ steps.darwin-toolchain.outputs.compiler }}" ]]; then
+              compiler="${{ steps.darwin-toolchain.outputs.compiler }}"
+            fi
+            hardware_compiled="${{ steps.darwin-probe.outputs.compiled }}"
+            hardware_available="${{ steps.darwin-probe.outputs.available }}"
           fi
           jq -n \
             --arg adapter_version "$adapter_version" \
@@ -530,8 +763,8 @@ jobs:
             --arg goarch "${{ matrix.goarch }}" \
             --arg compiler "$compiler" \
             --arg runtime "${{ matrix.runtime }}" \
-            --arg hardware_compiled "${{ steps.unix-probe.outputs.compiled }}" \
-            --arg hardware_available "${{ steps.unix-probe.outputs.available }}" \
+            --arg hardware_compiled "$hardware_compiled" \
+            --arg hardware_available "$hardware_available" \
             --argjson numkong "${{ matrix.numkong }}" \
             '{
               abi_version: 5,
@@ -559,10 +792,76 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  reuse-smoke:
+    name: Smoke test reused native library (${{ needs.plan.outputs.reuse_tag }})
+    needs: plan
+    if: needs.plan.outputs.rebuild == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.6"
+          cache: true
+
+      - name: Download and verify reused Linux amd64 native library
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reuse_dir="$RUNNER_TEMP/reused-native"
+          mkdir -p "$reuse_dir"
+          gh release download "${{ needs.plan.outputs.reuse_tag }}" \
+            --pattern "vector-engine-abi5-linux-amd64.zip" \
+            --pattern "SHA256SUMS" \
+            --dir "$reuse_dir"
+          (cd "$reuse_dir" && grep "vector-engine-abi5-linux-amd64.zip" SHA256SUMS | sha256sum -c -)
+          unzip -q "$reuse_dir/vector-engine-abi5-linux-amd64.zip" -d "$reuse_dir/unpacked"
+          library="$reuse_dir/unpacked/libvector_engine.so"
+          test -f "$library"
+          python3 - "$library" <<'PY'
+          import ctypes, sys
+          lib = ctypes.CDLL(sys.argv[1])
+          lib.bluge_usearch_abi_version.restype = ctypes.c_uint32
+          abi = lib.bluge_usearch_abi_version()
+          assert abi == 5, f"expected ABI 5, got {abi}"
+          PY
+          echo "REUSED_LINUX_LIBRARY=$library" >> "$GITHUB_ENV"
+
+      - name: Run Go integration tests against reused native library
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            BLUGE_USEARCH_LIBRARY_PATH="$REUSED_LINUX_LIBRARY" go test -count=1 ./...
+          else
+            BLUGE_USEARCH_LIBRARY_PATH="$REUSED_LINUX_LIBRARY" \
+              go test -run 'Test(Embedded)?USearchVectorBackend$' -count=1 .
+          fi
+
   release:
     name: Publish Bluge release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: native-library
+    needs:
+      - plan
+      - native-library
+      - reuse-smoke
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      needs.plan.result == 'success' &&
+      (
+        (needs.plan.outputs.rebuild == 'true' && needs.native-library.result == 'success') ||
+        (needs.plan.outputs.rebuild == 'false' && needs.reuse-smoke.result == 'success')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -572,12 +871,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Download validated native artifacts
+        if: needs.plan.outputs.rebuild == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: vector-engine-*
           path: release-artifacts
 
-      - name: Verify and archive release assets
+      - name: Verify and archive freshly built release assets
+        if: needs.plan.outputs.rebuild == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -626,6 +927,41 @@ jobs:
           ## Vector Engine
 
           Prebuilt vector search libraries for Bluge $tag.
+
+          Download the archive for your platform and place the library next to the
+          application executable, or set BLUGE_USEARCH_LIBRARY_PATH.
+          EOF
+
+      - name: Reuse verified native release assets from matching tag
+        if: needs.plan.outputs.rebuild == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag is not semantic: $tag" >&2
+            exit 1
+          fi
+          reuse_tag="${{ needs.plan.outputs.reuse_tag }}"
+          mkdir -p dist
+          gh release download "$reuse_tag" \
+            --pattern "vector-engine-abi5-*.zip" \
+            --pattern "SHA256SUMS" \
+            --dir dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          for platform in windows-amd64 windows-arm64 linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+            test -f "dist/vector-engine-abi5-${platform}.zip"
+          done
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Vector Engine
+
+          Prebuilt vector search libraries for Bluge $tag.
+
+          The native \`usearch-ffi\` source tree is unchanged since $reuse_tag, so
+          this release reuses the verified ABI 5 archives from $reuse_tag after
+          re-running Go integration tests against the reused Linux native library.
 
           Download the archive for your platform and place the library next to the
           application executable, or set BLUGE_USEARCH_LIBRARY_PATH.

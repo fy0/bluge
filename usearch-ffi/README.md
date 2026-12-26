@@ -79,20 +79,26 @@ SIMD families. Tagged Bluge builds also include the repository's Apache-2.0
 license.
 
 Branch and pull-request builds remain temporary Actions artifacts. Pushing a
-semantic Bluge tag such as `v0.6.0` waits for all six native builds and their
-complete `CGO_ENABLED=0` Go test suites, then publishes the
-corresponding GitHub Release. Release assets use names such as
-`vector-engine-abi5-windows-amd64.zip` and are accompanied by a single
-`SHA256SUMS` file. GitHub also provides the normal source archives for the Go
-module in the same release.
+semantic Bluge tag such as `v0.6.0` publishes the corresponding GitHub Release:
+when the native `usearch-ffi` source tree (`Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `src/`, `include/`) has changed since the last release,
+the workflow rebuilds all six native libraries and validates them before
+publishing; when the native source tree is unchanged, the workflow re-runs the
+`CGO_ENABLED=0` Go test suite against the reused Linux native library and
+publishes the release with the verified ABI 5 archives from the matching
+previous release (a full rebuild can always be forced via `workflow_dispatch`).
+Release assets use names such as `vector-engine-abi5-windows-amd64.zip` and are
+accompanied by a single `SHA256SUMS` file. GitHub also provides the normal
+source archives for the Go module in the same release.
 
 32-bit Windows, 32-bit Linux, and 32-bit ARM are intentionally unsupported.
 
 There is exactly one native library for each OS/architecture pair. Windows is
-built only with the matching official LLVM 22.1.8 Windows package for the MSVC
-ABI, Linux only with GCC 13, and macOS only with the Apple Clang toolchain in
-Xcode 16.4. All targets use Rust 1.90.0. The workflow does not produce
-alternative GCC, Clang, or Zig builds for the same target.
+built with the matching official LLVM 22.1.8 Windows package for the MSVC ABI,
+Linux with GCC 13, and macOS (`x86_64-apple-darwin` and `aarch64-apple-darwin`)
+cross-compiled on Ubuntu 24.04 with `cargo-zigbuild` and `MacOSX15.5.sdk`
+(verified statically via `llvm-objdump` and `llvm-nm` plus `GOOS=darwin` Go
+cross-compilation). All targets use Rust 1.90.0.
 
 ## Runtime requirements
 
